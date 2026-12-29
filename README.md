@@ -137,6 +137,12 @@ uv run pytest
 
 测试说明、真实 Docker 测试和真实供应商 smoke test 见 [测试指南](doc/testing.md)。
 
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。该许可证在 MIT 风格授权的基础上，明确排除 Anthropic, PBC、其关联方以及代表其行事的 Claude 相关系统。
+
+MITNC-1.0 属于源代码可用（source-available）许可证，不是 OSI 定义的开源许可证；GitHub 会将其识别为 `Other`。
+
 ## 文档
 
 - [运行与配置操作指南](doc/operations.md)
