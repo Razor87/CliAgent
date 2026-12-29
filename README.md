@@ -133,7 +133,7 @@ uv run pytest -q -m 'not docker and not live and not sse'
 uv run pytest
 ```
 
-首次需要在 Gitee 仓库页面启用 Gitee Go；之后 `.workflow/unit-test.yml` 会在 `master` 的 Push/PR 时自动运行上述单元测试，也可在流水线页面手动触发。
+推送到 GitHub 后，`.github/workflows/unit-test.yml` 会在 `master` 的 Push/PR 时自动运行上述单元测试，也可在 Actions 页面手动触发。
 
 测试说明、真实 Docker 测试和真实供应商 smoke test 见 [测试指南](doc/testing.md)。
 
