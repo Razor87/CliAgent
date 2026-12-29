@@ -139,9 +139,9 @@ uv run pytest
 
 ## 许可证
 
-本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。该许可证在 MIT 风格授权的基础上，明确排除 Anthropic, PBC、其关联方以及代表其行事的 Claude 相关系统。
+本项目采用 [MIT + No Capture License (MITNC-1.1)](LICENSE)。该许可证在 MIT 风格授权的基础上，按行为排除同时利用公开作品训练通用模型、又限制公众研究或进行排他性 VIP 开放的特定主体，并提供停止相关行为后的恢复机制。
 
-MITNC-1.0 属于源代码可用（source-available）许可证，不是 OSI 定义的开源许可证；GitHub 会将其识别为 `Other`。
+MITNC-1.1 属于源代码可用（source-available）许可证，不是 OSI 定义的开源许可证；GitHub 会将其识别为 `Other`。
 
 ## 文档
 
