@@ -1,0 +1,37 @@
+version: '1.0'
+
+name: unit-tests
+displayName: 单元测试
+
+triggers:
+  push:
+    branches:
+      precise:
+        - master
+  pr:
+    branches:
+      precise:
+        - master
+
+stages:
+  - stage:
+      name: unit-test
+      displayName: 单元测试
+      strategy: naturally
+      trigger: auto
+      steps:
+        - step: build@python
+          name: pytest
+          displayName: 安装 Python 3.15 并运行单元测试
+          # Gitee Go 自带环境只负责启动；项目使用的 Python 由 uv 单独安装。
+          pythonVersion: '3.9'
+          commands: |
+            set -e
+            python3 --version
+            python3 -m pip install --user "uv==0.13.17"
+            export PATH="$HOME/.local/bin:$PATH"
+            export UV_PYTHON_INSTALL_MIRROR="https://mirrors.nju.edu.cn/github-release/astral-sh/python-build-standalone/"
+            uv --version
+            uv python install 3.15
+            uv sync --frozen --python 3.15
+            uv run --frozen pytest -q -m 'not docker and not live and not sse'
