@@ -1,0 +1,5 @@
+skills:
+  builtin_dir: skills
+  auto_select: true
+  max_selected: 2
+  trust_user_scripts: false

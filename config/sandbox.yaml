@@ -1,0 +1,56 @@
+sandbox:
+  enabled: false
+  backend: docker
+  image: null
+  image_profiles:
+    python: null
+    node: null
+    go: null
+    java: null
+    rust: null
+  allow_pull: false
+  allowed_registries:
+    - docker.io
+  max_workspace_bytes: 104857600
+
+  workspace:
+    default_mode: isolated_copy
+
+  network:
+    enabled: false
+    docker_network: agent-egress-internal
+    proxy_url: http://agent-proxy:8080
+    managed_proxy:
+      enabled: false
+      implementation: command
+      image: null
+      external_network: agent-egress-external
+      container_name: agent-proxy
+      command: []
+      allowed_domains: []
+      listen_port: 8080
+
+  lifecycle:
+    max_session_seconds: 3600
+    idle_timeout_seconds: 1800
+    max_active_sessions: 4
+    cleanup_orphans_on_startup: true
+
+  build:
+    enabled: false
+    dockerfile: Dockerfile
+    builder: default
+    timeout_seconds: 600
+    output_bytes: 65536
+    max_context_bytes: 104857600
+
+  defaults:
+    read_only_rootfs: true
+    no_new_privileges: true
+    cap_drop_all: true
+    resources:
+      cpus: 2
+      memory_mb: 2048
+      pids_limit: 128
+      timeout_seconds: 300
+      output_bytes: 65536

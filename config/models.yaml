@@ -1,0 +1,34 @@
+models:
+  deepseek_flash:
+    provider: deepseek
+    protocol: openai_compatible
+    model: deepseek-flash
+    model_env: DEEPSEEK_MODEL
+    base_url: https://api.deepseek.com
+    base_url_env: DEEPSEEK_BASE_URL
+    api_key_env: DEEPSEEK_API_KEY
+    request_timeout_seconds: 120
+    context_window: 128000
+    max_output_tokens: 8192
+    configured_capabilities:
+      - tool_calling
+      - streaming
+      - reasoning
+    tokenizer:
+      id: deepseek_v4
+      safety_margin_ratio: 0.10
+      minimum_margin_tokens: 512
+    provider_profile:
+      version: "2026-12-29"
+      api_surface: chat_completions
+      finish_reason_map:
+        stop: stop
+        tool_calls: tool_calls
+        length: length
+        content_filter: content_filter
+        insufficient_system_resource: resource_exhausted
+        aborted: aborted_upstream
+      reasoning_history:
+        mode: required_with_tools
+        preserve_unchanged: true
+      reasoning_request_style: deepseek_thinking

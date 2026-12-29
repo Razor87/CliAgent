@@ -1,0 +1,12 @@
+default_model: deepseek_flash
+max_loop_iterations: 8
+log_level: INFO
+data_dir: data
+task_timeout_seconds: 1800
+execution_lease_seconds: 900
+
+model_retry:
+  max_attempts: 2
+  base_delay_seconds: 0.5
+  max_delay_seconds: 5
+  retry_transport: false

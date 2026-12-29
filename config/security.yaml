@@ -1,0 +1,22 @@
+security:
+  default_effect: deny
+  workspace:
+    allowed_roots:
+      - "."
+    allow_read: true
+    allow_write: false
+    allow_delete: false
+    delete_requires_approval: true
+  command_execution:
+    enabled: false
+    require_sandbox: true
+    require_approval: true
+    allow_workspace_write: false
+    allow_network: false
+    max_cpus: 2
+    max_memory_mb: 2048
+    max_pids: 128
+    max_timeout_seconds: 300
+    max_output_bytes: 65536
+  approval:
+    expire_after_seconds: 300
