@@ -1,4 +1,4 @@
-"""命令行入口与交互式 REPL。
+"""Razor Agent 的命令行入口与交互式 REPL。
 
 本模块只负责 CLI 层的事情：解析参数、选择单次请求或多轮会话、把 Agent
 产生的流式片段写到终端，并把最终结果映射为进程退出码。
@@ -25,6 +25,7 @@ from agent.domain.response import FinishReason, ModelCallError
 from agent.security.approval import ConsoleApprovalManager
 from agent.utils.exceptions import AgentError
 from agent.utils.logger import get_logger
+from agent.utils.process import PROCESS_NAME, set_process_identity
 
 OutputWriter = Callable[[str], None]
 
@@ -257,15 +258,15 @@ def run_chat(
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    """构造 `agent` 命令的参数解析器。
+    """构造 `razor-agent` 命令的参数解析器。
 
     位置参数 prompt 有默认值，因此不传 prompt 也可以进入单次模式。
     `--skill` 使用 append，允许用户重复传入多个 Skill；其余开关均直接
     映射到 CLI 行为或 Application 配置。
     """
     parser = argparse.ArgumentParser(
-        prog="agent",
-        description="运行 Multi-Model Agent",
+        prog=PROCESS_NAME,
+        description="运行 Razor Agent",
     )
     parser.add_argument(
         "prompt",
@@ -324,6 +325,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     返回值约定：0 表示完成或正常退出，1 表示启动/请求失败，2 表示请求
     被模型 API 或本地安全边界以非正常终止原因结束。
     """
+    # 进程名称只影响 ps/top/htop 和调试器显示，必须在任何输出前尽力设置。
+    set_process_identity(PROCESS_NAME)
     load_dotenv()
     args = _build_parser().parse_args(argv)
 

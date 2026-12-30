@@ -7,13 +7,13 @@
 命令行：
 
 ```bash
-uv run agent --debug --chat
+uv run razor-agent --debug --chat
 ```
 
 环境变量：
 
 ```bash
-AGENT_LOG_LEVEL=DEBUG uv run agent --chat
+AGENT_LOG_LEVEL=DEBUG uv run razor-agent --chat
 ```
 
 优先级：
@@ -25,7 +25,7 @@ AGENT_LOG_LEVEL=DEBUG uv run agent --chat
 日志是写入标准错误流的单行 JSON：
 
 ```bash
-uv run agent --debug --chat 2>debug.jsonl
+uv run razor-agent --debug --chat 2>debug.jsonl
 tail -f debug.jsonl | jq .
 ```
 

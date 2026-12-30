@@ -1,4 +1,4 @@
-# Personal Agent
+# Razor Agent
 
 一个带安全边界、工具执行、持久化和沙箱的 Multi-Model Agent。
 
@@ -37,14 +37,17 @@ DEEPSEEK_MODEL=deepseek-flash
 单次请求：
 
 ```bash
-uv run agent "你好，请介绍一下你自己。"
+uv run razor-agent "你好，请介绍一下你自己。"
 ```
 
 多轮交互：
 
 ```bash
-uv run agent --chat
+uv run razor-agent --chat
 ```
+
+主命令为 `razor-agent`；旧命令 `agent` 继续保留为兼容别名。
+运行时进程标题和当前线程名为 `razor-agent`，在 `ps`、`top`、`htop` 中不会只显示为 `python`。
 
 `--chat` 进入项目自己实现的命令行 REPL，不是 IPython，也不是 Python 解释器。它使用标准 `input()`，当前没有 IPython 魔法命令、对象检查或补全。
 
@@ -72,17 +75,17 @@ quit
 继续已有会话：
 
 ```bash
-uv run agent --chat --conversation-id <conversation-id>
-uv run agent --conversation-id <conversation-id> "继续分析这个问题"
+uv run razor-agent --chat --conversation-id <conversation-id>
+uv run razor-agent --conversation-id <conversation-id> "继续分析这个问题"
 ```
 
 其他常用参数：
 
 ```bash
-uv run agent --model deepseek_flash "你好"
-uv run agent --show-reasoning "分析这个问题"
-uv run agent --no-stream "你好"
-uv run agent --skill code_review "审查当前项目"
+uv run razor-agent --model deepseek_flash "你好"
+uv run razor-agent --show-reasoning "分析这个问题"
+uv run razor-agent --no-stream "你好"
+uv run razor-agent --skill code_review "审查当前项目"
 ```
 
 内置 Skill 位于 `skills/`，用户 Skill 位于 `<AGENT_DATA_DIR>/skills/`。
@@ -106,14 +109,14 @@ uv run agent --skill code_review "审查当前项目"
 开启详细 JSON 调试日志：
 
 ```bash
-uv run agent --debug --chat
-AGENT_LOG_LEVEL=DEBUG uv run agent --chat
+uv run razor-agent --debug --chat
+AGENT_LOG_LEVEL=DEBUG uv run razor-agent --chat
 ```
 
 日志写入标准错误流：
 
 ```bash
-uv run agent --debug --chat 2>debug.jsonl
+uv run razor-agent --debug --chat 2>debug.jsonl
 tail -f debug.jsonl | jq .
 ```
 
