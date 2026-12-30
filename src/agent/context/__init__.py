@@ -1,3 +1,5 @@
+"""上下文管理模块公开接口。"""
+
 from .compressor import ContextCompressor
 from .context_manager import ContextBuildResult, ContextManager
 from .message_selector import (

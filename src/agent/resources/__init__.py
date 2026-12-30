@@ -1,1 +1,1 @@
-"""Packaged runtime resources."""
+"""随 Python 包分发的运行资源。"""

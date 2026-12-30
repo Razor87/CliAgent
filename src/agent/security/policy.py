@@ -1,3 +1,5 @@
+"""可由 YAML 配置构造的安全策略值对象。"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -8,6 +10,12 @@ from agent.domain.execution import ResourceLimits
 
 @dataclass(frozen=True, slots=True)
 class SecurityPolicy:
+    """本地文件、命令、网络和审批的静态策略。
+
+    该对象只描述“允许什么”；具体动作是否越过工作区边界仍由
+    ResourceGuard 和 SecurityManager 在每次调用时验证。
+    """
+
     allowed_roots: tuple[Path, ...]
     allow_read: bool = True
     allow_write: bool = False
@@ -28,6 +36,7 @@ class SecurityPolicy:
     default_effect: str = "deny"
 
     def __post_init__(self) -> None:
+        """禁止放宽默认策略，并在启动阶段规范化所有允许根目录。"""
         if self.default_effect != "deny":
             raise ValueError("当前阶段只允许 default_effect=deny")
         if not self.allowed_roots:
@@ -44,4 +53,5 @@ class SecurityPolicy:
 
     @property
     def primary_root(self) -> Path:
+        """返回默认工作区根目录，用于构造本地工具上下文。"""
         return self.allowed_roots[0]

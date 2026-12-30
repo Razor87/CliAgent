@@ -1,3 +1,11 @@
+"""沙箱执行的统一编排层。
+
+SandboxRunner 接收已经授权的 SandboxCommand 和 AuthorizationCeiling，负责
+编译约束、解析镜像、管理工作区模式、复用任务容器、处理 Compose 依赖与
+受控代理，并返回有界执行结果。它不自行判断用户是否授权，也不能绕过
+PolicyCompiler 或 DockerBackend 的隔离下限。
+"""
+
 from __future__ import annotations
 
 import difflib
@@ -49,6 +57,8 @@ from .workspace import WorkspaceManager
 
 
 class SandboxRunner:
+    """命令、隔离副本、Compose 服务和受控代理的协调器。"""
+
     def __init__(
         self,
         *,
@@ -60,6 +70,7 @@ class SandboxRunner:
         sandbox_manager: SandboxManager,
         transaction_manager: TransactionManager | None = None,
     ) -> None:
+        """保存所有沙箱子组件并注册会话淘汰清理回调。"""
         self.settings = settings
         self.policy_compiler = policy_compiler
         self.image_resolver = image_resolver
@@ -95,6 +106,12 @@ class SandboxRunner:
         labels: Mapping[str, str] | None = None,
         remaining_timeout_seconds: float | None = None,
     ) -> SandboxResult:
+        """执行一个已授权的沙箱命令。
+
+        先用 PolicyCompiler 编译最终约束并检查工作区挂载范围，再解析固定
+        镜像。任务会话可复用，但每次调用仍由上层 ToolExecutor 独立授权；
+        临时任务、超时或输出截断后会主动销毁会话，避免污染后续执行。
+        """
         self.logger.debug(
             "sandbox_run_requested",
             execution_id=execution_id,
@@ -134,6 +151,7 @@ class SandboxRunner:
         network_name: str | None = None
         proxy_url: str | None = None
         if constraints.network_enabled:
+            # 联网命令只能使用已确认的 internal 网络，并通过受控代理出口。
             if (
                 not self.settings.network_enabled
                 or not self.settings.network_name
@@ -162,6 +180,7 @@ class SandboxRunner:
         cwd = _container_workdir(command.cwd_relative_parts)
 
         if session is not None:
+            # 复用前必须确认镜像、约束和挂载完全一致，不能放宽旧会话边界。
             self.logger.debug(
                 "sandbox_session_reused",
                 execution_id=execution_id,
@@ -190,6 +209,7 @@ class SandboxRunner:
 
         copied_workspace: Path | None = None
         if constraints.workspace_mode is WorkspaceMode.ISOLATED_COPY:
+            # isolated_copy 只挂载过滤后的副本，所有修改先在副本内发生。
             copied_workspace = self.workspace_manager.create_isolated_copy(
                 source_root,
                 execution_id=execution_id,
@@ -213,6 +233,7 @@ class SandboxRunner:
         elif constraints.workspace_mode is WorkspaceMode.READ_ONLY:
             workspace_host_path = source_root
         elif constraints.workspace_mode is WorkspaceMode.WORKSPACE_WRITE:
+            # workspace_write 只有在 Security Manager 明确给出该模式下才会到达。
             workspace_host_path = source_root
         else:
             raise SandboxPolicyError(
@@ -254,6 +275,7 @@ class SandboxRunner:
                 timeout_seconds=_bounded_remaining(command_deadline),
             )
         except Exception:
+            # 会话创建/执行任一阶段失败都清理容器、网络和副本。
             self.close_task(task_key)
             raise
         if ephemeral or result.timed_out or result.output_truncated:
@@ -261,6 +283,7 @@ class SandboxRunner:
         return result
 
     def close_task(self, task_key: str) -> None:
+        """按服务、容器、网络、工作区副本的顺序清理任务资源。"""
         self.logger.debug("task_sandbox_cleanup_started", task_key=task_key)
         self._remove_task_services(task_key)
         self.sandbox_manager.close_session(task_key)
@@ -271,6 +294,7 @@ class SandboxRunner:
         self.logger.debug("task_sandbox_cleanup_finished", task_key=task_key)
 
     def _cleanup_evicted_task(self, task_key: str) -> None:
+        """会话被 SandboxManager 淘汰时同步清理 Runner 自己的附属资源。"""
         self._remove_task_services(task_key)
         self._remove_task_network(task_key)
         workspace = self._task_workspaces.pop(task_key, None)
@@ -286,6 +310,7 @@ class SandboxRunner:
         service: ComposeServiceRuntimeSpec,
         labels: Mapping[str, str] | None = None,
     ) -> ComposeServiceSession:
+        """启动或复用任务内一个已通过 ComposePlanner 检查的依赖服务。"""
         self.logger.debug(
             "compose_service_start_requested",
             task_key=task_key,
@@ -296,6 +321,7 @@ class SandboxRunner:
         key = (task_key, service.name)
         existing = self._service_sessions.get(key)
         if existing is not None:
+            # 同任务服务可复用，但镜像/命令/环境发生变化时必须拒绝覆盖。
             current = self._service_specs.get(key)
             if current is None or (
                 current.image,
@@ -340,6 +366,7 @@ class SandboxRunner:
         try:
             self.sandbox_manager.backend.start(container_id)
         except Exception:
+            # 启动失败立即删除半成品容器，避免遗留服务进程。
             self.sandbox_manager.backend.remove(container_id)
             raise
         session = ComposeServiceSession(
@@ -365,6 +392,7 @@ class SandboxRunner:
         task_key: str,
         service_name: str,
     ) -> bool:
+        """判断任务内指定服务是否已经登记。"""
         return (task_key, service_name) in self._service_sessions
 
     def stop_compose_service(
@@ -372,6 +400,7 @@ class SandboxRunner:
         task_key: str,
         service_name: str,
     ) -> bool:
+        """停止并删除一个任务依赖服务；不存在时返回 False。"""
         key = (task_key, service_name)
         session = self._service_sessions.pop(key, None)
         self._service_specs.pop(key, None)
@@ -388,6 +417,7 @@ class SandboxRunner:
         timeout_seconds: float,
         poll_interval_seconds: float = 0.25,
     ) -> None:
+        """等待服务健康；无 healthcheck、unhealthy 或超时都明确失败。"""
         session = self._service_sessions.get((task_key, service_name))
         if session is None:
             raise SandboxError(
@@ -425,6 +455,7 @@ class SandboxRunner:
         timeout_seconds: float,
         poll_interval_seconds: float = 0.25,
     ) -> None:
+        """等待一次性依赖服务结束，并要求退出码为 0。"""
         session = self._service_sessions.get((task_key, service_name))
         if session is None:
             raise SandboxError(
@@ -464,6 +495,7 @@ class SandboxRunner:
         service: ComposeServiceRuntimeSpec,
         labels: Mapping[str, str] | None,
     ) -> ComposeServiceSpec:
+        """把运行规格转换为带 Agent 标签、资源和受控网络的服务规格。"""
         digest = hashlib.sha256(
             f"{self.settings.instance_id}:{task_key}:{service.name}".encode(
                 "utf-8"
@@ -492,6 +524,7 @@ class SandboxRunner:
         )
 
     def _ensure_task_network(self, task_key: str) -> str:
+        """为任务依赖服务创建或复用带标签的 internal 网络。"""
         existing = self._task_networks.get(task_key)
         if existing is not None:
             return existing
@@ -511,6 +544,7 @@ class SandboxRunner:
         return name
 
     def _remove_task_services(self, task_key: str) -> None:
+        """按登记顺序删除任务关联的所有 Compose 服务容器。"""
         keys = [
             key
             for key in self._service_sessions
@@ -522,6 +556,7 @@ class SandboxRunner:
             self.sandbox_manager.backend.remove(session.container_id)
 
     def _remove_task_network(self, task_key: str) -> None:
+        """删除任务专用 internal 网络；仍被占用时由后端忽略错误。"""
         network = self._task_networks.pop(task_key, None)
         if network is not None:
             self.sandbox_manager.backend.remove_network(network)
@@ -532,6 +567,7 @@ class SandboxRunner:
         *,
         include_diff: bool = True,
     ) -> tuple[WorkspaceChange, ...]:
+        """比较隔离副本与基线哈希，生成待应用变更；不会修改宿主工作区。"""
         workspace = self._task_workspaces.get(task_key)
         if workspace is None:
             raise SandboxError("当前任务没有可应用的 isolated_copy 工作区")
@@ -583,6 +619,11 @@ class SandboxRunner:
         paths: tuple[str, ...],
         resource_guard: ResourceGuard,
     ) -> tuple[WorkspaceChange, ...]:
+        """把指定变更从隔离副本事务性应用到宿主工作区。
+
+        应用前重新检测宿主文件和副本内容是否仍是预览时的版本；任何冲突
+        都会拒绝覆盖。所有写入经过 ResourceGuard，失败时按备份回滚。
+        """
         workspace = self._task_workspaces.get(task_key)
         if workspace is None:
             raise SandboxError("当前任务没有可应用的 isolated_copy 工作区")
@@ -607,6 +648,7 @@ class SandboxRunner:
             for change in selected
         ]
 
+        # 先写 journal 和备份，再开始任何宿主文件修改。
         transaction = self.transaction_manager.prepare(
             task_key=task_key,
             source_root=workspace.source_root,
@@ -625,6 +667,7 @@ class SandboxRunner:
                 applied.append(change)
             transaction.commit()
         except Exception as exc:
+            # 回滚失败时保留更明确错误，提示人工核对事务目录。
             try:
                 transaction.rollback()
             except Exception as rollback_exc:
@@ -649,9 +692,11 @@ class SandboxRunner:
         return tuple(applied)
 
     def recover_transactions(self, resource_guard: ResourceGuard) -> int:
+        """启动时恢复上次未完成的文件事务。"""
         return self.transaction_manager.recover_all(resource_guard)
 
     def ensure_managed_proxy(self) -> str | None:
+        """按配置创建并启动受控 HTTPS CONNECT 代理容器。"""
         if not self.settings.managed_proxy_enabled:
             return None
         if self._managed_proxy_container_id is not None:
@@ -690,6 +735,7 @@ class SandboxRunner:
             )
         internal_network = self.settings.network_name
         external_network = self.settings.managed_proxy_external_network
+        # 代理横跨内部与外部网络，是唯一允许连接外部网络的受控容器。
         backend.ensure_internal_network(
             internal_network,
             labels={
@@ -774,6 +820,7 @@ class SandboxRunner:
             if healthcheck is not None:
                 self._wait_managed_proxy_healthy(container_id)
         except Exception:
+            # 代理启动失败时清理容器和外部网络，避免留下可连外网残留物。
             backend.remove(container_id)
             backend.remove_network(external_network)
             raise
@@ -789,6 +836,7 @@ class SandboxRunner:
         return container_id
 
     def _wait_managed_proxy_healthy(self, container_id: str) -> None:
+        """等待内置代理监听端口健康；最多等待 10 秒。"""
         deadline = time.monotonic() + 10.0
         backend = self.sandbox_manager.backend
         while True:
@@ -807,6 +855,7 @@ class SandboxRunner:
             time.sleep(min(0.25, remaining))
 
     def stop_managed_proxy(self) -> None:
+        """停止代理容器并尝试删除其外部网络；可重复调用。"""
         container_id = self._managed_proxy_container_id
         self._managed_proxy_container_id = None
         if container_id is not None:
@@ -819,6 +868,7 @@ class SandboxRunner:
             self.sandbox_manager.backend.remove_network(external)
 
     def cleanup_orphans(self) -> int:
+        """清理带本实例标签的遗留容器、网络和隔离工作区。"""
         backend = self.sandbox_manager.backend
         if not backend.available():
             return 0
@@ -845,6 +895,7 @@ def _verify_session_compatibility(
     constraints: ExecutionConstraints,
     extra_mounts: tuple[SandboxMount, ...],
 ) -> None:
+    """确保复用会话的镜像、约束和挂载与本次请求完全一致。"""
     if session.spec.image != image:
         raise SandboxPolicyError("同一任务沙箱不能切换镜像")
     if session.spec.constraints != constraints:
@@ -854,12 +905,14 @@ def _verify_session_compatibility(
 
 
 def _container_workdir(parts: tuple[str, ...]) -> str:
+    """把相对路径组件映射到容器内 /workspace 路径。"""
     if not parts:
         return "/workspace"
     return "/workspace/" + "/".join(parts)
 
 
 def _bounded_remaining(deadline: float | None) -> float | None:
+    """计算距离任务截止时间的剩余秒数；不足 1 秒拒绝启动新命令。"""
     if deadline is None:
         return None
     remaining = deadline - time.monotonic()
@@ -869,6 +922,7 @@ def _bounded_remaining(deadline: float | None) -> float | None:
 
 
 def _hash_tree(root: Path) -> dict[str, str]:
+    """生成隔离副本的相对路径到 SHA-256 基线映射。"""
     result: dict[str, str] = {}
     ignored = {"__pycache__", ".pytest_cache", ".mypy_cache"}
     for current_root, dirs, names in os.walk(root, followlinks=False):
@@ -891,6 +945,7 @@ def _preflight_change(
     workspace: TaskWorkspace,
     change: WorkspaceChange,
 ) -> ChangeBackup:
+    """应用前检查宿主/副本文件是否仍是预览版本，并准备回滚备份。"""
     relative = Path(change.relative_path)
     if relative.is_absolute() or any(part == ".." for part in relative.parts):
         raise SandboxError("变更路径非法")
@@ -898,6 +953,7 @@ def _preflight_change(
     copy_path = workspace.copy_root.joinpath(*relative.parts)
     if change.change_type is WorkspaceChangeType.ADDED:
         if source_path.exists() or source_path.is_symlink():
+            # 新增文件若已被用户创建，绝不覆盖。
             raise SandboxError(
                 f"宿主新增目标已存在，拒绝覆盖: {change.relative_path}"
             )
@@ -914,6 +970,7 @@ def _preflight_change(
     if source_path.is_symlink() or not source_path.is_file():
         raise SandboxError(f"宿主原文件不可安全应用: {change.relative_path}")
     if _sha256_file(source_path) != change.previous_sha256:
+        # 宿主文件在预览后变化时，旧差异不再适用。
         raise SandboxError(
             f"宿主文件已变化，拒绝覆盖: {change.relative_path}"
         )
@@ -940,6 +997,7 @@ def _apply_change(
     *,
     resource_guard: ResourceGuard,
 ) -> None:
+    """通过 ResourceGuard 把单条已验证变更写入宿主工作区。"""
     if change.change_type is WorkspaceChangeType.DELETED:
         resource = resource_guard.normalize_write_target(
             change.relative_path,
@@ -968,6 +1026,7 @@ def _render_change_diff(
     *,
     old_hash: str | None,
 ) -> tuple[str | None, bool, bool]:
+    """生成有限长度的统一 diff，并标记冲突/二进制文件。"""
     relative = Path(relative_path)
     source_file = workspace.source_root.joinpath(*relative.parts)
     copy_file = workspace.copy_root.joinpath(*relative.parts)
@@ -1000,8 +1059,10 @@ def _render_change_diff(
         new_bytes = copy_file.read_bytes()
 
     if conflict:
+        # 宿主状态已偏离基线，展示文本 diff 会误导用户。
         return None, False, True
     if max(len(old_bytes), len(new_bytes)) > 1024 * 1024:
+        # 超过 1MiB 的文本不展开 diff，避免耗尽上下文。
         return None, False, False
     try:
         old_text = old_bytes.decode("utf-8")
@@ -1027,11 +1088,13 @@ def _render_change_diff(
         )
     )
     if len(diff) > 8000:
+        # 预览只用于人工确认，保留前缀即可。
         diff = diff[:8000] + "\n... [diff truncated]"
     return diff, False, False
 
 
 def _sha256_file(path: Path) -> str:
+    """流式计算文件哈希，供差异检测和回滚校验使用。"""
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(65536), b""):

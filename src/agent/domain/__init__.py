@@ -1,4 +1,4 @@
-"""Shared domain models for the agent."""
+"""Agent 跨模块共享的领域模型公开入口。"""
 
 from .common import (
     Capability,

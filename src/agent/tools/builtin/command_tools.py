@@ -1,3 +1,10 @@
+"""受控 Shell 命令工具定义。
+
+工具只接受 argv 数组，不解析 shell 语法；默认在 isolated_copy 中写入，
+可写宿主工作区和受控联网通过独立工具名显式注册，避免模型用普通命令
+暗中扩大权限。
+"""
+
 from __future__ import annotations
 
 from typing import Any, Mapping
@@ -23,6 +30,7 @@ from agent.utils.exceptions import ToolExecutionError
 def _resolve_workspace(
     arguments: Mapping[str, Any], context: ToolContext
 ) -> ResourceSet:
+    """校验 cwd 是授权工作区内的目录。"""
     cwd = arguments.get("cwd", ".")
     assert isinstance(cwd, str)
     resource = context.resource_guard.normalize_relative(
@@ -40,6 +48,7 @@ def _build_sandbox_command(
     workspace_write: bool = False,
     network: bool = False,
 ) -> SandboxCommand:
+    """构造 argv 沙箱命令，并声明所需的写入/网络能力。"""
     raw_command = invocation.arguments["command"]
     assert isinstance(raw_command, list)
     if not raw_command:
@@ -68,6 +77,7 @@ def register_command_tools(
     network: bool = False,
     tool_name: str | None = None,
 ) -> None:
+    """注册一种命令工具变体；默认使用隔离副本、不可写宿主、不联网。"""
     if tool_name is None:
         if workspace_write and network:
             name = "run_command_networked_workspace_write"

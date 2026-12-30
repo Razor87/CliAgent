@@ -1,3 +1,10 @@
+"""用户审批交互和审批指纹计算。
+
+审批指纹使用规范化 JSON 覆盖工具、参数、资源、主体、任务和策略版本；
+同一审批只能在对应 execution_id 上消费一次。审批内容变化或策略版本
+变化都会使指纹失配，运行层必须重新审批。
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -18,13 +25,18 @@ FINGERPRINT_VERSION = 1
 
 
 class ApprovalManager(Protocol):
-    def request_approval(self, request: ApprovalRequest) -> ApprovalStatus: ...
+    """向用户呈现审批请求并返回审批状态。"""
+
+    def request_approval(self, request: ApprovalRequest) -> ApprovalStatus:
+        """请求用户处理一次审批并返回最终状态。"""
+        ...
 
 
 class RejectAllApprovalManager:
-    """Safe stub until an interactive approval workflow is implemented."""
+    """默认拒绝所有审批请求的安全桩，适合非交互环境。"""
 
     def request_approval(self, request: ApprovalRequest) -> ApprovalStatus:
+        """记录拒绝事件并返回 REJECTED。"""
         get_logger("agent.security.approval").debug(
             "approval_auto_rejected",
             execution_id=request.execution_id,
@@ -34,12 +46,16 @@ class RejectAllApprovalManager:
 
 
 class ConsoleApprovalManager:
+    """在标准输入输出中逐项展示操作信息并询问用户。"""
+
     def __init__(self, *, input_fn=input, output_fn=print) -> None:
+        """允许测试注入输入/输出函数，避免依赖真实终端。"""
         self.input_fn = input_fn
         self.output_fn = output_fn
         self.logger = get_logger("agent.security.approval")
 
     def request_approval(self, request: ApprovalRequest) -> ApprovalStatus:
+        """等待一次明确的 y/yes 才批准，其余输入或 EOF 都拒绝。"""
         self.logger.debug(
             "approval_prompt_started",
             execution_id=request.execution_id,
@@ -90,6 +106,7 @@ def build_approval_request(
     *,
     expires_at: datetime | None = None,
 ) -> ApprovalRequest:
+    """根据授权请求创建绑定 execution_id 的待审批记录。"""
     fingerprint = approval_fingerprint(request)
     return ApprovalRequest(
         approval_id=str(uuid4()),
@@ -110,6 +127,11 @@ def build_approval_request(
 
 
 def approval_fingerprint(request: AuthorizationRequest) -> str:
+    """计算审批内容指纹。
+
+    使用排序键、紧凑 JSON 和 allow_nan=False，确保等价请求得到相同
+    指纹，同时拒绝不可稳定序列化的 NaN/Infinity。
+    """
     payload: dict[str, Any] = {
         "fingerprint_version": FINGERPRINT_VERSION,
         "execution_id": request.execution_id,
@@ -148,6 +170,7 @@ def approval_fingerprint(request: AuthorizationRequest) -> str:
 
 
 def _argument_summary(arguments: Mapping[str, Any]) -> str:
+    """生成供终端展示的短参数摘要，不写入完整敏感参数。"""
     compact = json.dumps(
         arguments,
         ensure_ascii=False,

@@ -1,3 +1,10 @@
+"""YAML 配置读取、类型校验和领域对象构造。
+
+配置加载属于启动阶段的安全边界：任何字段类型错误、未授权能力组合或
+未固定 digest 的镜像都会立即抛出 ConfigurationError，而不是采用宽松
+默认值继续运行。默认原则是关闭高风险能力，只有显式配置才能开启。
+"""
+
 from __future__ import annotations
 
 import math
@@ -30,6 +37,8 @@ DEFAULT_CONFIG_DIR = PROJECT_ROOT / "config"
 
 @dataclass(frozen=True, slots=True)
 class ModelRetrySettings:
+    """模型调用重试参数。"""
+
     max_attempts: int = 2
     base_delay_seconds: float = 0.5
     max_delay_seconds: float = 5.0
@@ -38,6 +47,8 @@ class ModelRetrySettings:
 
 @dataclass(frozen=True, slots=True)
 class SettingsConfig:
+    """应用级运行参数，包括默认模型、预算、租约和重试。"""
+
     default_model: str
     max_loop_iterations: int = 8
     log_level: str = "INFO"
@@ -51,6 +62,8 @@ class SettingsConfig:
 
 @dataclass(frozen=True, slots=True)
 class SecuritySettings:
+    """安全策略配置；所有危险能力默认关闭。"""
+
     allowed_roots: tuple[Path, ...]
     allow_read: bool = True
     allow_write: bool = False
@@ -67,6 +80,8 @@ class SecuritySettings:
 
 @dataclass(frozen=True, slots=True)
 class SandboxSettings:
+    """Docker 沙箱的运行规格、镜像策略、资源和生命周期配置。"""
+
     enabled: bool = False
     backend: str = "docker"
     image: str | None = None
@@ -107,6 +122,8 @@ class SandboxSettings:
 
 @dataclass(frozen=True, slots=True)
 class SandboxBuildSettings:
+    """项目镜像构建参数。"""
+
     enabled: bool = False
     dockerfile: str = "Dockerfile"
     builder: str = "default"
@@ -117,6 +134,8 @@ class SandboxBuildSettings:
 
 @dataclass(frozen=True, slots=True)
 class SkillsSettings:
+    """Skill 目录、选择数量和用户脚本信任策略。"""
+
     builtin_dir: Path
     auto_select: bool = True
     max_selected: int = 2
@@ -125,6 +144,8 @@ class SkillsSettings:
 
 @dataclass(frozen=True, slots=True)
 class AppConfig:
+    """一次启动所需的全部配置集合。"""
+
     models: Mapping[str, ModelConfig]
     settings: SettingsConfig
     security: SecuritySettings
@@ -133,6 +154,7 @@ class AppConfig:
 
 
 def _read_mapping(path: Path) -> dict[str, Any]:
+    """读取 YAML 文件并保证顶层是映射；错误统一包装为配置异常。"""
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
@@ -150,6 +172,7 @@ def _read_mapping(path: Path) -> dict[str, Any]:
 
 
 def _required_str(raw: Mapping[str, Any], key: str, *, where: str) -> str:
+    """读取必填非空字符串字段。"""
     value = raw.get(key)
     if not isinstance(value, str) or not value.strip():
         raise ConfigurationError(f"{where}.{key} 必须是非空字符串")
@@ -159,6 +182,7 @@ def _required_str(raw: Mapping[str, Any], key: str, *, where: str) -> str:
 def _optional_str(
     raw: Mapping[str, Any], key: str, *, where: str
 ) -> str | None:
+    """读取可省略字符串；出现时必须是空白剥离后的非空值。"""
     value = raw.get(key)
     if value is None:
         return None
@@ -168,6 +192,7 @@ def _optional_str(
 
 
 def _positive_int(raw: Mapping[str, Any], key: str, *, where: str) -> int:
+    """读取正整数，并排除会被 Python 当作 int 的 bool。"""
     value = raw.get(key)
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ConfigurationError(f"{where}.{key} 必须是正整数")
@@ -175,6 +200,7 @@ def _positive_int(raw: Mapping[str, Any], key: str, *, where: str) -> int:
 
 
 def _capability_set(value: Any, *, where: str) -> frozenset[Capability]:
+    """把能力名称列表解析为 Capability 集合，拒绝未知能力。"""
     if value is None:
         return frozenset()
     if not isinstance(value, list):
@@ -186,6 +212,7 @@ def _capability_set(value: Any, *, where: str) -> frozenset[Capability]:
 
 
 def _parse_reasoning_policy(raw: Any, *, where: str) -> ReasoningHistoryPolicy:
+    """解析历史推理内容的留存模式。"""
     if not isinstance(raw, dict):
         raise ConfigurationError(f"{where} 必须是对象")
     try:
@@ -201,6 +228,7 @@ def _parse_reasoning_policy(raw: Any, *, where: str) -> ReasoningHistoryPolicy:
 def _parse_finish_reason_map(
     raw: Any, *, where: str
 ) -> dict[str, FinishReason]:
+    """解析供应商 raw finish_reason 到统一枚举的映射。"""
     if not isinstance(raw, dict):
         raise ConfigurationError(f"{where} 必须是对象")
     result: dict[str, FinishReason] = {}
@@ -224,6 +252,7 @@ def _parse_finish_reason_map(
 def _parse_error_code_map(
     raw: Any, *, where: str
 ) -> dict[str, ModelCallErrorCategory]:
+    """解析供应商原始错误码到统一错误分类的映射。"""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -242,6 +271,7 @@ def _parse_error_code_map(
 
 
 def _parse_provider_profile(raw: Any, *, where: str) -> ProviderProfile:
+    """解析供应商协议 Profile，并检查映射值均属于领域枚举。"""
     if not isinstance(raw, dict):
         raise ConfigurationError(f"{where} 必须是对象")
     version = _required_str(raw, "version", where=where)
@@ -276,6 +306,7 @@ def _parse_provider_profile(raw: Any, *, where: str) -> ProviderProfile:
 
 
 def _parse_tokenizer(raw: Any, *, where: str) -> TokenizerConfig | None:
+    """解析可选的本地 Tokenizer 配置及安全余量。"""
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -299,6 +330,7 @@ def _parse_tokenizer(raw: Any, *, where: str) -> TokenizerConfig | None:
 
 
 def parse_model_config(config_id: str, raw: Any) -> ModelConfig:
+    """把一个 models.yaml 条目解析为不可变 ModelConfig。"""
     where = f"models.{config_id}"
     if not isinstance(raw, dict):
         raise ConfigurationError(f"{where} 必须是对象")
@@ -363,6 +395,7 @@ def parse_model_config(config_id: str, raw: Any) -> ModelConfig:
 
 
 def load_models(path: Path) -> dict[str, ModelConfig]:
+    """加载全部模型配置并以 config_id 为键返回。"""
     raw = _read_mapping(path)
     models_raw = raw.get("models")
     if not isinstance(models_raw, dict) or not models_raw:
@@ -374,6 +407,7 @@ def load_models(path: Path) -> dict[str, ModelConfig]:
 
 
 def load_settings(path: Path) -> SettingsConfig:
+    """加载并校验 settings.yaml；限制超时和重试次数，防止失控配置。"""
     raw = _read_mapping(path)
     default_model = _required_str(raw, "default_model", where="settings")
     max_iterations = raw.get("max_loop_iterations", 8)
@@ -465,6 +499,7 @@ def load_security(
     *,
     project_root: Path,
 ) -> SecuritySettings:
+    """加载 security.yaml，强制 default deny 和命令执行必须使用沙箱。"""
     raw = _read_mapping(path)
     security_raw = raw.get("security")
     if not isinstance(security_raw, dict):
@@ -491,6 +526,7 @@ def load_security(
         roots.append(candidate)
 
     def bool_value(key: str, default: bool) -> bool:
+        """读取 workspace 下的严格布尔开关。"""
         value = workspace.get(key, default)
         if not isinstance(value, bool):
             raise ConfigurationError(f"security.workspace.{key} 必须是布尔值")
@@ -583,6 +619,7 @@ def load_security(
 
 
 def load_sandbox(path: Path) -> SandboxSettings:
+    """加载沙箱配置并验证镜像 digest、网络域名和资源边界。"""
     raw = _read_mapping(path)
     sandbox_raw = raw.get("sandbox")
     if not isinstance(sandbox_raw, dict):
@@ -967,6 +1004,7 @@ def load_sandbox(path: Path) -> SandboxSettings:
 
 
 def _valid_network_domain(value: str) -> bool:
+    """检查受控代理域名格式；只接受规范化 ASCII 域名。"""
     domain = value.strip().casefold()
     return (
         bool(domain)
@@ -982,6 +1020,7 @@ def load_skills(
     *,
     project_root: Path,
 ) -> SkillsSettings:
+    """加载 Skill 配置；用户脚本默认不受信任。"""
     raw = _read_mapping(path)
     skills_raw = raw.get("skills")
     if not isinstance(skills_raw, dict):
@@ -1022,6 +1061,7 @@ def load_skills(
 def load_app_config(
     config_dir: Path = DEFAULT_CONFIG_DIR,
 ) -> AppConfig:
+    """加载整套配置，并确认 default_model 在模型表中存在。"""
     config_dir = Path(config_dir).resolve()
     models = load_models(config_dir / "models.yaml")
     settings = load_settings(config_dir / "settings.yaml")
@@ -1054,6 +1094,7 @@ def _optional_int(
     *,
     where: str,
 ) -> int:
+    """读取可选正整数，省略时使用默认值。"""
     value = raw.get(key, default)
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ConfigurationError(f"{where}.{key} 必须是正整数")
@@ -1067,6 +1108,7 @@ def _optional_number(
     *,
     where: str,
 ) -> float:
+    """读取可选正数，并将其统一转换为 float。"""
     value = raw.get(key, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         raise ConfigurationError(f"{where}.{key} 必须是正数")
@@ -1080,6 +1122,7 @@ def _optional_bool(
     *,
     where: str,
 ) -> bool:
+    """读取严格布尔值，避免字符串值被误解释。"""
     value = raw.get(key, default)
     if not isinstance(value, bool):
         raise ConfigurationError(f"{where}.{key} 必须是布尔值")

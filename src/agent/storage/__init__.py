@@ -1,3 +1,5 @@
+"""数据持久化和启动恢复公开接口。"""
+
 from .database import Database
 from .instance_lock import InstanceLock
 from .interfaces import (

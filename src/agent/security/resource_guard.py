@@ -1,3 +1,10 @@
+"""受控本地文件访问边界。
+
+ResourceGuard 使用目录文件描述符、O_NOFOLLOW、路径规范化和硬链接检查，
+把工具的相对路径约束在 allowed_roots 内。它既能解析只读目标，也能以
+临时文件 + fsync + rename 的方式原子写入，防止符号链接逃逸和半写文件。
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -13,11 +20,14 @@ from .types import Resource
 
 
 class ResourceAccessError(Exception):
-    """A local file operation was denied by the resource boundary."""
+    """本地文件操作越过资源安全边界。"""
 
 
 class ResourceGuard:
+    """授权根目录下的路径解析、读取、原子写入和删除守卫。"""
+
     def __init__(self, allowed_roots: tuple[Path, ...]) -> None:
+        """解析并固定所有授权根目录，后续不再接受动态扩展。"""
         self.allowed_roots = tuple(
             Path(root).resolve() for root in allowed_roots
         )
@@ -29,6 +39,11 @@ class ResourceGuard:
         *,
         workspace_root: Path,
     ) -> Resource:
+        """把工具传入的相对路径解析为已授权的资源对象。
+
+        路径必须存在、不能是绝对路径、不能包含 `..`，并且解析后的真实
+        路径仍在工作区根内；普通文件还必须不是硬链接。
+        """
         root = Path(workspace_root).resolve()
         if root not in self.allowed_roots:
             raise ResourceAccessError(f"工作区未授权: {workspace_root}")
@@ -53,6 +68,7 @@ class ResourceGuard:
         if not resolved.is_relative_to(root):
             raise ResourceAccessError("路径逃逸出授权工作区")
         if resolved.is_file():
+            # 硬链接可能把授权目录内的路径指向目录外的同一 inode。
             _reject_hardlink(resolved.stat())
         resource = Resource(
             resource_type="file" if resolved.is_file() else "directory",
@@ -69,6 +85,7 @@ class ResourceGuard:
         return resource
 
     def is_allowed(self, resource: Resource) -> bool:
+        """再次校验资源的工作区归属，供执行前最后一道检查使用。"""
         root = Path(resource.workspace_root).resolve()
         if root not in self.allowed_roots:
             return False
@@ -85,6 +102,7 @@ class ResourceGuard:
         return allowed
 
     def sha256_regular_file(self, resource: Resource) -> str:
+        """通过受控文件描述符分块计算普通文件 SHA-256。"""
         digest = hashlib.sha256()
         with self.open_regular_file(resource) as stream:
             for chunk in iter(lambda: stream.read(65536), b""):
@@ -103,6 +121,11 @@ class ResourceGuard:
         *,
         workspace_root: Path,
     ) -> Resource:
+        """规范化一个可能尚不存在的写入目标。
+
+        父目录必须存在且不能通过符号链接逃逸；目标若存在只能是普通文件，
+        不能被目录、符号链接或硬链接覆盖。
+        """
         root = Path(workspace_root).resolve()
         if root not in self.allowed_roots:
             raise ResourceAccessError(f"工作区未授权: {workspace_root}")
@@ -144,6 +167,7 @@ class ResourceGuard:
         *,
         workspace_root: Path,
     ) -> None:
+        """以 dir_fd 相对操作创建缺失父目录，逐级使用 O_NOFOLLOW。"""
         root = Path(workspace_root).resolve()
         if root not in self.allowed_roots:
             raise ResourceAccessError(f"工作区未授权: {workspace_root}")
@@ -191,6 +215,11 @@ class ResourceGuard:
         )
 
     def write_bytes(self, resource: Resource, data: bytes) -> None:
+        """原子写入普通文件。
+
+        先写入随机临时文件并 fsync，再通过 os.replace 原子替换目标；
+        失败时清理临时文件，避免留下半写内容。
+        """
         if not self.is_allowed(resource) or not resource.relative_parts:
             raise ResourceAccessError("写入目标不在授权范围内")
         root_fd = self._open_root(resource)
@@ -263,6 +292,7 @@ class ResourceGuard:
         )
 
     def delete_file(self, resource: Resource) -> None:
+        """只删除普通文件，拒绝目录、符号链接和硬链接。"""
         if not self.is_allowed(resource) or not resource.relative_parts:
             raise ResourceAccessError("删除目标不在授权范围内")
         root_fd = self._open_root(resource)
@@ -298,6 +328,7 @@ class ResourceGuard:
         )
 
     def open_regular_file(self, resource: Resource) -> BinaryIO:
+        """打开只读普通文件，并返回已绑定 fd 的二进制流。"""
         if not self.is_allowed(resource):
             raise ResourceAccessError("资源不在授权范围内")
         if not resource.relative_parts:
@@ -334,6 +365,7 @@ class ResourceGuard:
             os.close(root_fd)
 
     def list_directory(self, resource: Resource) -> list[dict[str, str]]:
+        """列出目录项并标记类型，不跟随符号链接读取目标。"""
         if not self.is_allowed(resource):
             raise ResourceAccessError("资源不在授权范围内")
         root_fd = self._open_root(resource)
@@ -365,6 +397,7 @@ class ResourceGuard:
             os.close(root_fd)
 
     def _open_root(self, resource: Resource) -> int:
+        """打开工作区根目录，作为所有相对路径操作的 dir_fd 起点。"""
         return os.open(
             resource.workspace_root,
             os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
@@ -372,6 +405,7 @@ class ResourceGuard:
 
     @staticmethod
     def _relative_parts(raw_path: str) -> tuple[str, ...]:
+        """校验相对路径语法并过滤空组件和当前目录组件。"""
         if not raw_path or "\x00" in raw_path:
             raise ResourceAccessError("路径无效")
         path = Path(raw_path)
@@ -383,6 +417,7 @@ class ResourceGuard:
         return parts
 
     def _walk_directories(self, root_fd: int, parts: tuple[str, ...]) -> int:
+        """逐级打开目录并拒绝符号链接，返回最末级目录 fd。"""
         current_fd = root_fd
         try:
             for part in parts:
@@ -404,5 +439,6 @@ class ResourceGuard:
 
 
 def _reject_hardlink(info: os.stat_result) -> None:
+    """拒绝链接计数大于 1 的文件，降低通过硬链接逃逸授权区的风险。"""
     if info.st_nlink > 1:
         raise ResourceAccessError("拒绝访问存在多个硬链接的普通文件")

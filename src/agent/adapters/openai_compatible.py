@@ -1,3 +1,12 @@
+"""OpenAI 兼容 Chat Completions 协议适配器。
+
+本模块把供应商返回的对象、流式 chunk 和错误统一转换为 domain 层模型。
+供应商差异通过 `ProviderProfile` 声明式配置隔离：非标准 finish_reason、
+推理参数风格和历史推理回放策略都在这里处理，AgentLoop 不判断供应商名。
+
+日志只记录数量、状态和错误分类，不记录 Prompt 正文、模型正文或密钥。
+"""
+
 from __future__ import annotations
 
 import json
@@ -33,6 +42,12 @@ from .base import DeltaCallback, ModelAdapter, normalize_finish_reason
 
 
 class OpenAICompatibleAdapter(ModelAdapter):
+    """OpenAI Chat Completions 兼容协议的通用实现。
+
+    同一个类可服务于 DeepSeek、GLM、Qwen 等兼容接口，差异来自注入的
+    ModelConfig/ProviderProfile，而不是在方法内部写供应商条件分支。
+    """
+
     SUPPORTED_CAPABILITIES = frozenset(
         {
             Capability.TOOL_CALLING,
@@ -43,6 +58,11 @@ class OpenAICompatibleAdapter(ModelAdapter):
     )
 
     def __init__(self, config: ModelConfig, client: Any) -> None:
+        """验证模型配置并保存客户端。
+
+        配置声明了 Adapter 无法实现的能力时立即失败，避免运行到请求中途
+        才产生不一致行为。
+        """
         super().__init__(config)
         if config.provider_profile is None:
             raise ValueError(
@@ -65,6 +85,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
 
     @property
     def supported_capabilities(self) -> frozenset[Capability]:
+        """返回此协议实现实际支持的能力集合。"""
         return self.SUPPORTED_CAPABILITIES
 
     def complete(
@@ -74,6 +95,11 @@ class OpenAICompatibleAdapter(ModelAdapter):
         on_delta: DeltaCallback | None = None,
         timeout_seconds: float | None = None,
     ) -> ModelResponse:
+        """执行模型调用并把供应商结果转换为 ModelResponse。
+
+        提供 `on_delta` 时走流式分支，并把有效 timeout 收紧到配置上限和
+        任务剩余时间中的较小值。异常统一映射为可分类的 ModelCallError。
+        """
         if (
             on_delta is not None
             and Capability.STREAMING
@@ -108,6 +134,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
                 return self._normalize_stream(response, on_delta)
             return self._normalize_response(response)
         except openai.APITimeoutError as exc:
+            # 网络/限流/服务端错误允许上层按策略重试；认证和协议错误不重试。
             raise self._map_error(exc, retryable=True) from exc
         except openai.APIConnectionError as exc:
             raise self._map_error(exc, retryable=True) from exc
@@ -129,6 +156,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
         *,
         stream: bool = False,
     ) -> dict[str, Any]:
+        """把统一 ModelRequest 序列化为 OpenAI 兼容请求体。"""
         payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": [
@@ -163,6 +191,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
             payload["reasoning_effort"] = request.reasoning_effort
 
         extra_body = dict(request.provider_options)
+        # 推理开关属于供应商扩展字段，按 ProviderProfile 声明的样式注入。
         if request.reasoning_enabled is not None:
             style = self.config.provider_profile.reasoning_request_style
             if style is ReasoningRequestStyle.DEEPSEEK_THINKING:
@@ -179,12 +208,14 @@ class OpenAICompatibleAdapter(ModelAdapter):
             payload["extra_body"] = extra_body
         if stream:
             payload["stream"] = True
+            # 显式请求末帧 usage，便于响应完成后校准 Token 预算。
             payload["stream_options"] = {"include_usage": True}
         return payload
 
     def _serialize_message(
         self, message: Message, request: ModelRequest
     ) -> dict[str, Any]:
+        """把一条领域 Message 转成供应商消息结构。"""
         data: dict[str, Any] = {
             "role": message.role.value,
             "content": message.content,
@@ -201,6 +232,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
             return data
 
         if message.tool_calls:
+            # OpenAI 协议要求 function.arguments 是 JSON 字符串而不是对象。
             data["tool_calls"] = [
                 {
                     "id": call.id,
@@ -224,6 +256,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
     def _should_replay_reasoning(
         self, message: Message, request: ModelRequest
     ) -> bool:
+        """按 ProviderProfile 决定历史推理内容是否回传给模型。"""
         if message.reasoning_content is None:
             return False
         policy = self.config.provider_profile.reasoning_history
@@ -240,6 +273,11 @@ class OpenAICompatibleAdapter(ModelAdapter):
         stream: Any,
         on_delta: DeltaCallback,
     ) -> ModelResponse:
+        """消费流式 chunk，并合并正文、推理内容和增量 tool_calls。
+
+        tool_calls 以 chunk 的 index 作为槽位，因为后续 chunk 通常只携带
+        参数片段；必须等流结束后再尝试解析完整 JSON。
+        """
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         tool_buffers: dict[int, dict[str, Any]] = {}
@@ -278,6 +316,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
                         )
                     )
                 for raw_call in getattr(delta, "tool_calls", None) or ():
+                    # 同一工具调用会跨多个 chunk，按 index 累积 id/name/arguments。
                     index = getattr(raw_call, "index", 0)
                     buffer = tool_buffers.setdefault(
                         index,
@@ -302,6 +341,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
                 raw_finish_reason = finish
 
         if raw_finish_reason is None:
+            # 没有终态的流可能被网络截断，不能误当成正常完成。
             raise ModelCallError(
                 category=ModelCallErrorCategory.INVALID_STREAM,
                 message="流式响应结束但没有终态 finish_reason",
@@ -361,6 +401,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
         return response
 
     def _normalize_response(self, response: Any) -> ModelResponse:
+        """归一化非流式 Chat Completion 响应。"""
         choices = getattr(response, "choices", None)
         if not choices:
             raise ModelCallError(
@@ -445,6 +486,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
         raw_tool_calls: tuple[Any, ...],
         finish_reason: FinishReason,
     ) -> tuple[tuple[ToolCall, ...], OutputState, dict[str, Any]]:
+        """解析非流式工具调用；任何非法项都会把整个工具输出标为 PARTIAL。"""
         if not raw_tool_calls:
             return (), OutputState.ABSENT, {}
 
@@ -479,6 +521,7 @@ class OpenAICompatibleAdapter(ModelAdapter):
     def _map_error(
         self, exc: openai.APIError, *, retryable: bool
     ) -> ModelCallError:
+        """把 SDK 异常映射为稳定错误分类，并保留原始错误码供排障。"""
         category = _classify_openai_error(exc)
         profile = self.config.provider_profile
         raw_code = _error_code(exc)
@@ -512,6 +555,7 @@ SUPPORTED_CAPABILITIES = OpenAICompatibleAdapter.SUPPORTED_CAPABILITIES
 
 
 def _safe_get(obj: Any, name: str) -> Any:
+    """兼容读取 SDK 字段和额外字段，兼容层通常把扩展值放进 model_extra。"""
     value = getattr(obj, name, None)
     if value is not None:
         return value
@@ -527,6 +571,7 @@ def _output_state(
     *,
     empty_state: OutputState,
 ) -> OutputState:
+    """根据终止原因判断已有文本是完整输出还是部分输出。"""
     if not value:
         return empty_state
     if finish_reason in {
@@ -538,6 +583,7 @@ def _output_state(
 
 
 def _parse_usage(raw_usage: Any) -> UsageInfo | None:
+    """解析 usage；字段缺失或类型不符时返回 None，而不是伪造计数。"""
     if raw_usage is None:
         return None
     prompt = getattr(raw_usage, "prompt_tokens", None)
@@ -556,6 +602,7 @@ def _parse_stream_tool_calls(
     buffers: Mapping[int, Mapping[str, Any]],
     finish_reason: FinishReason,
 ) -> tuple[tuple[ToolCall, ...], OutputState, dict[str, Any]]:
+    """合并并解析流式 tool_calls 缓冲，返回完整调用和解析状态。"""
     if not buffers:
         return (), OutputState.ABSENT, {}
     parsed: list[ToolCall] = []
@@ -593,6 +640,7 @@ def _parse_stream_tool_calls(
 
 
 def _classify_openai_error(exc: openai.APIError) -> ModelCallErrorCategory:
+    """按 SDK 异常类型映射到统一错误分类。"""
     if isinstance(exc, (openai.APITimeoutError, openai.APIConnectionError)):
         return ModelCallErrorCategory.TRANSPORT
     if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
@@ -607,6 +655,7 @@ def _classify_openai_error(exc: openai.APIError) -> ModelCallErrorCategory:
 
 
 def _error_code(exc: openai.APIError) -> str | None:
+    """从常见 OpenAI 错误响应体中提取原始 code。"""
     body = getattr(exc, "body", None)
     if isinstance(body, Mapping):
         code = body.get("code")
@@ -619,6 +668,7 @@ def _error_code(exc: openai.APIError) -> str | None:
 
 
 def _retry_after(exc: openai.APIError) -> float | None:
+    """读取 Retry-After 响应头；无法解析时交给上层使用指数退避。"""
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None)
     if not headers:

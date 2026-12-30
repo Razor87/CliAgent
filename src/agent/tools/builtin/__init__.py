@@ -1,3 +1,5 @@
+"""内置工具注册入口。"""
+
 from .build_tools import register_build_tools
 from .command_tools import register_command_tools
 from .compose_tools import register_compose_tools

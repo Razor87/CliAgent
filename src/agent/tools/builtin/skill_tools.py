@@ -1,3 +1,10 @@
+"""Skill 脚本的统一沙箱执行工具。
+
+脚本必须来自当前任务已加载的不可变 Skill 快照，位于 scripts/ 子目录，
+并在每次调用前重新核对 manifest 哈希。ToolSpec 只声明能力需求，真正
+的容器隔离由 SandboxRunner 落实。
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -25,6 +32,7 @@ from agent.utils.exceptions import SkillValidationError, ToolExecutionError
 def _resolve_workspace(
     arguments: Mapping[str, Any], context: ToolContext
 ) -> ResourceSet:
+    """Skill 脚本工具以当前授权工作区为执行上下文。"""
     resource = context.resource_guard.normalize_relative(
         ".",
         workspace_root=context.workspace_root,
@@ -33,6 +41,7 @@ def _resolve_workspace(
 
 
 def _build_skill_command(invocation: ToolInvocation) -> SandboxCommand:
+    """校验 Skill 脚本哈希并构造只读快照挂载的沙箱命令。"""
     skill_id = invocation.arguments["skill_id"]
     script = invocation.arguments["script"]
     raw_args = invocation.arguments.get("args", [])
@@ -62,6 +71,7 @@ def _build_skill_command(invocation: ToolInvocation) -> SandboxCommand:
     if snapshot_script.is_symlink() or not snapshot_script.is_file():
         raise ToolExecutionError("Skill 快照脚本不存在")
     if _sha256(snapshot_script) != expected_hash:
+        # 执行前重新核对内容，避免快照/源文件被替换形成 TOCTOU 窗口。
         raise ToolExecutionError("Skill 脚本哈希不匹配")
 
     script_inside_container = f"/skills/{skill_id}/{relative_posix}"
@@ -84,6 +94,7 @@ def _build_skill_command(invocation: ToolInvocation) -> SandboxCommand:
 
 
 def register_skill_tools(registry: ToolRegistry) -> None:
+    """注册高风险 Skill 脚本工具；执行仍需进入安全审批链。"""
     registry.register(
         ToolSpec(
             name="run_skill_script",
@@ -126,6 +137,7 @@ def register_skill_tools(registry: ToolRegistry) -> None:
 
 
 def _sha256(path: Path) -> str:
+    """流式计算 Skill 快照脚本的 SHA-256。"""
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(65536), b""):

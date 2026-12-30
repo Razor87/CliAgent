@@ -1,3 +1,9 @@
+"""工作区文本文件的受限字面搜索。
+
+搜索使用有界 BFS，忽略常见依赖/缓存目录和二进制文件，并限制目录数、
+文件数、单文件大小和结果长度，防止一次搜索耗尽内存或上下文预算。
+"""
+
 from __future__ import annotations
 
 import json
@@ -43,6 +49,7 @@ def _resolve_search_root(
     arguments: Mapping[str, Any],
     context: ToolContext,
 ) -> ResourceSet:
+    """确保搜索根目录在授权工作区内。"""
     path = arguments.get("path", ".")
     assert isinstance(path, str)
     resource = context.resource_guard.normalize_relative(
@@ -55,6 +62,7 @@ def _resolve_search_root(
 
 
 def _search_files(invocation: ToolInvocation) -> str:
+    """执行字面查询并返回匹配行、扫描统计和截断标记。"""
     query = invocation.arguments["query"]
     case_sensitive = invocation.arguments.get("case_sensitive", True)
     max_results = invocation.arguments.get("max_results", 50)
@@ -126,6 +134,7 @@ def _search_files(invocation: ToolInvocation) -> str:
                 raw = raw[:_MAX_FILE_BYTES]
                 scan_limited = True
             if b"\x00" in raw[:4096]:
+                # 前 4KiB 含 NUL 视为二进制，避免把大文件当文本搜索。
                 skipped_entries += 1
                 continue
             text = raw.decode("utf-8", errors="replace")
@@ -180,6 +189,7 @@ def _snippet(
     *,
     case_sensitive: bool,
 ) -> str:
+    """截取命中行附近片段，保证结果有界且保留查询位置。"""
     stripped = line.strip()
     if len(stripped) <= _MAX_LINE_CHARS:
         return stripped
@@ -199,6 +209,7 @@ def _snippet(
 
 
 def register_search_tools(registry: ToolRegistry) -> None:
+    """注册只读 search_files 工具。"""
     registry.register(
         ToolSpec(
             name="search_files",

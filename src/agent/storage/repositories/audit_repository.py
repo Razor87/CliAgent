@@ -1,3 +1,5 @@
+"""SQLite 安全审计事件持久化。"""
+
 from __future__ import annotations
 
 import json
@@ -8,10 +10,14 @@ from agent.storage.database import Database
 
 
 class SQLiteAuditRepository:
+    """按追加方式保存 AuditEvent，不修改历史事件。"""
+
     def __init__(self, database: Database) -> None:
+        """注入数据库访问对象。"""
         self.database = database
 
     def record(self, event: AuditEvent) -> None:
+        """写入一条审计事件；调用方负责确保 details 已脱敏。"""
         timestamp = event.timestamp or datetime.now(timezone.utc)
         with self.database.transaction() as connection:
             connection.execute(
@@ -57,6 +63,7 @@ class SQLiteAuditRepository:
             )
 
     def list_by_execution(self, execution_id: str) -> tuple[AuditEvent, ...]:
+        """按 event_id 顺序返回某次执行的所有审计事件。"""
         connection = self.database.connect()
         try:
             rows = connection.execute(

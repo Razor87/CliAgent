@@ -1,3 +1,5 @@
+"""工具管理模块公开接口。"""
+
 from .executor import ToolExecutor
 from .registry import ToolRegistry
 from .spec import (

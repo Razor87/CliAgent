@@ -1,3 +1,10 @@
+"""任务级沙箱会话池和容器生命周期管理。
+
+同一任务复用容器以减少启动开销，但每次工具调用仍由 ToolExecutor 单独
+授权。管理器负责会话上限、空闲/总寿命过期、并发执行计数和淘汰回调，
+不负责判断一次命令是否获准。
+"""
+
 from __future__ import annotations
 
 import threading
@@ -13,6 +20,8 @@ from .types import SandboxResult, SandboxSession, SandboxSpec
 
 
 class SandboxManager:
+    """管理 task_key 到 SandboxSession 的映射。"""
+
     def __init__(
         self,
         backend: SandboxBackend,
@@ -21,6 +30,7 @@ class SandboxManager:
         idle_timeout_seconds: int = 1800,
         max_active_sessions: int = 4,
     ) -> None:
+        """初始化会话表、每任务锁和活跃执行计数。"""
         if max_active_sessions <= 0:
             raise ValueError("max_active_sessions 必须大于 0")
         self.backend = backend
@@ -38,9 +48,11 @@ class SandboxManager:
         self,
         callback: Callable[[str], None] | None,
     ) -> None:
+        """注册会话淘汰回调，供 Runner 同步清理事务目录等附属资源。"""
         self._eviction_callback = callback
 
     def get_session(self, task_key: str) -> SandboxSession | None:
+        """获取任务会话；过期会话会被移除并触发回调。"""
         evicted: list[str] = []
         with self._lock:
             session = self._sessions.get(task_key)
@@ -66,6 +78,11 @@ class SandboxManager:
         task_key: str,
         spec: SandboxSpec,
     ) -> SandboxSession:
+        """复用有效会话，或创建并启动新的任务容器。
+
+        超过并发上限时只能淘汰当前未执行的最近最少使用会话；所有会话
+        都在执行中则拒绝新会话。创建/启动失败会立即删除半成品容器。
+        """
         evicted: list[str] = []
         with self._lock:
             existing = self._sessions.get(task_key)
@@ -99,6 +116,7 @@ class SandboxManager:
 
             container_id = self.backend.create(spec)
             try:
+                # 容器创建后先连接所需网络，再启动；中途失败必须清理。
                 extra_networks = (
                     spec.additional_networks
                     if spec.constraints.network_enabled
@@ -144,6 +162,7 @@ class SandboxManager:
         cwd: str,
         timeout_seconds: float | None = None,
     ) -> SandboxResult:
+        """在指定会话中执行一条命令，并把剩余任务时间收紧到命令超时。"""
         with self._lock:
             session_lock = self._session_locks.get(session.task_key)
             if session_lock is None:
@@ -204,6 +223,7 @@ class SandboxManager:
                     ),
                 )
             finally:
+                # 无论命令成功、超时还是异常，都释放“正在执行”计数。
                 with self._lock:
                     self._active_executions[session.task_key] = max(
                         0,
@@ -240,11 +260,13 @@ class SandboxManager:
         return result
 
     def close_session(self, task_key: str) -> bool:
+        """关闭并删除任务会话；不存在时返回 False。"""
         with self._lock:
             removed = self._remove_locked(task_key)
         return removed
 
     def cleanup_expired(self) -> int:
+        """主动清理所有已过期且当前未执行命令的会话。"""
         evicted: list[str] = []
         with self._lock:
             self._evict_expired_locked(evicted)
@@ -252,6 +274,7 @@ class SandboxManager:
         return len(evicted)
 
     def _remove_locked(self, task_key: str) -> bool:
+        """在持有全局锁时移除会话并删除容器。"""
         session = self._sessions.pop(task_key, None)
         self._session_locks.pop(task_key, None)
         self._active_executions.pop(task_key, None)
@@ -261,6 +284,7 @@ class SandboxManager:
         return True
 
     def _evict_expired_locked(self, evicted: list[str]) -> None:
+        """只淘汰没有活跃 exec 的过期会话，避免中断正在执行的命令。"""
         expired = [
             task_key
             for task_key, session in self._sessions.items()
@@ -272,6 +296,7 @@ class SandboxManager:
             evicted.append(task_key)
 
     def _least_recent_inactive_locked(self) -> str | None:
+        """返回最近最少使用且没有活跃执行的会话键。"""
         candidates = [
             (session.last_used_at, task_key)
             for task_key, session in self._sessions.items()
@@ -283,6 +308,7 @@ class SandboxManager:
         return candidates[0][1]
 
     def _expired(self, session: SandboxSession) -> bool:
+        """检查总寿命或空闲时间任一是否超过限制。"""
         now = time.monotonic()
         return (
             now - session.created_at > self.max_session_seconds
@@ -290,6 +316,7 @@ class SandboxManager:
         )
 
     def _notify_evicted(self, task_keys: list[str]) -> None:
+        """在释放全局锁后通知外部清理回调，避免回调重入死锁。"""
         callback = self._eviction_callback
         if callback is None:
             return

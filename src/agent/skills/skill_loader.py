@@ -1,3 +1,10 @@
+"""Skill 发现、快照、哈希校验和脚本路径约束。
+
+Skill 文件来自外部目录，属于潜在不可信输入。加载器会拒绝符号链接，
+为全部文件计算 SHA-256 manifest，创建只读快照，并在脚本执行前重新核对
+相对路径和哈希，防止检查后被替换（TOCTOU）。
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -27,6 +34,8 @@ _INTERPRETER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 class SkillLoader:
+    """从内置/用户目录发现 Skill，并以不可变快照方式加载。"""
+
     def __init__(
         self,
         *,
@@ -35,6 +44,7 @@ class SkillLoader:
         snapshot_root: Path,
         trust_user_scripts: bool = False,
     ) -> None:
+        """固定各目录根路径；用户脚本是否允许执行由配置显式决定。"""
         self.builtin_root = Path(builtin_root).resolve()
         self.user_root = Path(user_root).resolve()
         self.snapshot_root = Path(snapshot_root).resolve()
@@ -42,6 +52,7 @@ class SkillLoader:
         self.logger = get_logger("agent.skills.loader")
 
     def discover(self) -> tuple[SkillMetadata, ...]:
+        """扫描内置和用户 Skill 目录，返回基础元数据。"""
         discovered: list[SkillMetadata] = []
         if self.builtin_root.is_dir():
             discovered.extend(
@@ -68,6 +79,10 @@ class SkillLoader:
         return tuple(discovered)
 
     def load(self, metadata: SkillMetadata) -> LoadedSkill:
+        """加载 Skill 并绑定内容 manifest 和快照。
+
+        相同哈希的快照可复用；复用时也必须重新验证，不能仅相信目录存在。
+        """
         manifest = _build_manifest(metadata)
         snapshot = (
             self.snapshot_root
@@ -102,6 +117,7 @@ class SkillLoader:
         loaded: LoadedSkill,
         script_relative_path: str,
     ) -> tuple[Path, str]:
+        """在执行前验证脚本确实来自不可变快照且哈希未变化。"""
         if not loaded.metadata.scripts_allowed:
             raise SkillValidationError("该 Skill 来源不允许执行脚本")
         path = _safe_relative_path(script_relative_path)
@@ -126,6 +142,7 @@ class SkillLoader:
         return target, actual_hash
 
     def runtime(self, loaded: LoadedSkill) -> SkillRuntime:
+        """提取工具层执行 Skill 脚本所需的运行时摘要。"""
         script_hashes = {
             path: digest
             for path, digest in loaded.manifest.files.items()
@@ -149,6 +166,7 @@ class SkillLoader:
         source: SkillSource,
         scripts_allowed: bool,
     ) -> list[SkillMetadata]:
+        """扫描单个 Skill 根目录；目录名必须与 frontmatter name 一致。"""
         result: list[SkillMetadata] = []
         for child in sorted(root.iterdir(), key=lambda path: path.name):
             if not child.is_dir() or child.is_symlink():
@@ -183,6 +201,7 @@ class SkillLoader:
         snapshot: Path,
         manifest: SkillManifest,
     ) -> None:
+        """复制文件到临时目录、验证哈希并原子替换为只读快照。"""
         snapshot.parent.mkdir(parents=True, exist_ok=True)
         temp = snapshot.parent / f".tmp-{uuid4().hex}"
         try:
@@ -207,6 +226,7 @@ class SkillLoader:
 
 
 def _parse_skill_file(path: Path) -> tuple[dict, str]:
+    """解析带简单 frontmatter 的 SKILL.md，并严格校验字段类型。"""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -268,6 +288,7 @@ def _parse_skill_file(path: Path) -> tuple[dict, str]:
 
 
 def _build_manifest(metadata: SkillMetadata) -> SkillManifest:
+    """遍历 Skill 文件并生成稳定 manifest；符号链接和特殊文件直接拒绝。"""
     files: dict[str, str] = {}
     root = metadata.root_path
     for current_root, dirs, names in os.walk(root, followlinks=False):
@@ -311,6 +332,7 @@ def _build_manifest(metadata: SkillMetadata) -> SkillManifest:
 
 
 def _verify_snapshot(snapshot: Path, manifest: SkillManifest) -> None:
+    """逐文件验证快照存在且内容哈希与 manifest 一致。"""
     for relative, expected_hash in manifest.files.items():
         target = snapshot.joinpath(*Path(relative).parts)
         if target.is_symlink() or not target.is_file():
@@ -320,6 +342,7 @@ def _verify_snapshot(snapshot: Path, manifest: SkillManifest) -> None:
 
 
 def _safe_relative_path(raw_path: str) -> Path:
+    """限制 Skill 脚本必须使用相对路径且不能包含父目录跳转。"""
     if not raw_path or "\x00" in raw_path:
         raise SkillValidationError("脚本路径无效")
     path = Path(raw_path)
@@ -329,6 +352,7 @@ def _safe_relative_path(raw_path: str) -> Path:
 
 
 def _sha256_file(path: Path) -> str:
+    """流式计算文件 SHA-256，避免大文件一次性读入内存。"""
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(65536), b""):

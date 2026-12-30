@@ -1,3 +1,5 @@
+"""沙箱执行基础设施公开接口。"""
+
 from .manager import SandboxManager
 from .policy import SandboxPolicyCompiler
 from .runner import SandboxRunner

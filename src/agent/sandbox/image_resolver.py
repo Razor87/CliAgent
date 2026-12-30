@@ -1,3 +1,10 @@
+"""沙箱镜像解析和项目类型探测。
+
+解析顺序为显式配置镜像、受控构建产物、项目类型 profile；存在 Dockerfile/
+Compose 但未构建时直接失败，避免退回一个与项目环境不匹配的隐式镜像。
+所有解析结果必须固定到 digest。
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -18,11 +25,15 @@ _PROJECT_DETECTORS = (
 
 
 class ImageResolver:
+    """缓存已构建镜像并按优先级解析本次使用的镜像。"""
+
     def __init__(self) -> None:
+        """初始化以工作区路径为键的已构建镜像表。"""
         self._built_images: dict[Path, str] = {}
         self.logger = get_logger("agent.sandbox.image_resolver")
 
     def register_built(self, workspace_root: Path, image_id: str) -> None:
+        """登记受控构建得到的 digest 镜像。"""
         if not _is_pinned(image_id):
             raise SandboxUnavailableError("构建结果必须记录固定 digest")
         self._built_images[Path(workspace_root).resolve()] = image_id
@@ -37,10 +48,12 @@ class ImageResolver:
         settings: SandboxRuntimeSettings,
         workspace_root: Path | None = None,
     ) -> str:
+        """解析并返回固定 digest 的镜像，否则抛出沙箱不可用异常。"""
         image = settings.image
         source = "configured" if image is not None else None
         project_type: str | None = None
         if image is None and workspace_root is not None:
+            # 优先使用本次受控构建产物，再使用项目类型 profile。
             image = self._built_images.get(Path(workspace_root).resolve())
             if image is not None:
                 source = "built"
@@ -68,6 +81,7 @@ class ImageResolver:
 
 
 def detect_project_type(workspace_root: Path) -> str | None:
+    """通过常见项目标记文件推断语言类型。"""
     workspace = Path(workspace_root)
     for project_type, markers in _PROJECT_DETECTORS:
         if any((workspace / marker).is_file() for marker in markers):
@@ -76,6 +90,7 @@ def detect_project_type(workspace_root: Path) -> str | None:
 
 
 def _has_project_build_files(workspace_root: Path) -> bool:
+    """判断工作区是否包含需要受控镜像构建的项目配置。"""
     workspace = Path(workspace_root)
     return any(
         (workspace / name).is_file()
@@ -90,4 +105,5 @@ def _has_project_build_files(workspace_root: Path) -> bool:
 
 
 def _is_pinned(image: str) -> bool:
+    """镜像引用必须带 @sha256: 或本身是 sha256 digest。"""
     return image.startswith("sha256:") or "@sha256:" in image

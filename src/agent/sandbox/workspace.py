@@ -1,3 +1,5 @@
+"""隔离工作区创建、敏感文件过滤和清理。"""
+
 from __future__ import annotations
 
 import os
@@ -20,7 +22,10 @@ _IGNORED_NAMES = {
 
 
 class WorkspaceManager:
+    """在专用 sandboxes_root 下管理一次性项目副本。"""
+
     def __init__(self, sandboxes_root: Path) -> None:
+        """固定沙箱根目录，后续清理只允许操作该目录的直接子项。"""
         self.sandboxes_root = Path(sandboxes_root).resolve()
 
     def create_isolated_copy(
@@ -30,6 +35,7 @@ class WorkspaceManager:
         execution_id: str,
         max_bytes: int,
     ) -> Path:
+        """创建不含敏感目录和符号链接的工作区副本，并检查大小上限。"""
         source = Path(source_root).resolve()
         if not source.is_dir():
             raise SandboxError(f"工作区不存在: {source}")
@@ -55,6 +61,7 @@ class WorkspaceManager:
         return destination
 
     def cleanup(self, path: Path) -> None:
+        """仅删除 sandboxes_root 的直接子目录，防止误删宿主机路径。"""
         target = Path(path).resolve()
         if target.parent != self.sandboxes_root:
             raise SandboxError("拒绝清理沙箱根目录之外的路径")
@@ -62,6 +69,7 @@ class WorkspaceManager:
             shutil.rmtree(target)
 
     def cleanup_all(self) -> None:
+        """清理所有以 workspace- 开头的遗留隔离副本。"""
         if not self.sandboxes_root.exists():
             return
         for child in self.sandboxes_root.iterdir():
@@ -70,6 +78,7 @@ class WorkspaceManager:
 
 
 def _ignore_sensitive_and_symlink(directory: str, names: list[str]) -> set[str]:
+    """copytree 忽略规则：跳过凭据目录、.env、符号链接和特殊文件。"""
     ignored: set[str] = set()
     for name in names:
         full_path = os.path.join(directory, name)
@@ -89,6 +98,7 @@ def _ignore_sensitive_and_symlink(directory: str, names: list[str]) -> set[str]:
 
 
 def _directory_size(root: Path) -> int:
+    """统计普通文件实际大小，不跟随符号链接。"""
     total = 0
     for current_root, _, files in os.walk(root, followlinks=False):
         for name in files:

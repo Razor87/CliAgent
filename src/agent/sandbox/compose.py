@@ -1,3 +1,11 @@
+"""Docker Compose 文件的受限静态解析与运行规格生成。
+
+这里不直接执行 `docker compose up`。Compose 文件先被解析为服务计划和
+问题列表，凡是包含 build、privileged、宿主挂载、端口、设备、凭据文件、
+危险 namespace 等服务都会被标记为不兼容；只有通过检查的固定 digest
+服务才能转换成受控容器规格。
+"""
+
 from __future__ import annotations
 
 import re
@@ -24,11 +32,14 @@ _UNSAFE_SECURITY_OPTIONS = (
 
 @dataclass(frozen=True, slots=True)
 class ComposeIssue:
+    """Compose 服务或依赖图的一个策略/格式问题。"""
+
     code: str
     message: str
     service: str | None = None
 
     def as_dict(self) -> dict[str, str | None]:
+        """转换为可序列化的结构化结果。"""
         return {
             "service": self.service,
             "code": self.code,
@@ -38,6 +49,8 @@ class ComposeIssue:
 
 @dataclass(frozen=True, slots=True)
 class ComposeServicePlan:
+    """单个 Compose 服务的静态检查摘要。"""
+
     name: str
     image: str | None
     depends_on: tuple[str, ...]
@@ -46,9 +59,11 @@ class ComposeServicePlan:
 
     @property
     def policy_compatible(self) -> bool:
+        """服务是否没有策略问题，可以转换为运行规格。"""
         return not self.issues
 
     def as_dict(self) -> dict[str, Any]:
+        """输出服务计划，不包含环境变量的实际值。"""
         return {
             "name": self.name,
             "image": self.image,
@@ -61,18 +76,22 @@ class ComposeServicePlan:
 
 @dataclass(frozen=True, slots=True)
 class ComposePlan:
+    """整份 Compose 文件的检查结果。"""
+
     compose_file: str
     services: tuple[ComposeServicePlan, ...]
     issues: tuple[ComposeIssue, ...]
 
     @property
     def policy_compatible(self) -> bool:
+        """全局问题和服务问题都为空时，整份计划才算兼容。"""
         return not self.issues and all(
             service.policy_compatible for service in self.services
         )
 
     @property
     def compatible_services(self) -> tuple[str, ...]:
+        """返回通过检查、可作为受控依赖启动的服务名。"""
         return tuple(
             service.name
             for service in self.services
@@ -80,6 +99,7 @@ class ComposePlan:
         )
 
     def as_dict(self) -> dict[str, Any]:
+        """输出可序列化的完整检查计划。"""
         return {
             "compose_file": self.compose_file,
             "policy_compatible": self.policy_compatible,
@@ -93,6 +113,8 @@ class ComposePlan:
 
 @dataclass(frozen=True, slots=True)
 class ComposeServiceRuntimeSpec:
+    """静态检查后保留的最小运行规格。"""
+
     name: str
     image: str
     command: tuple[str, ...]
@@ -104,7 +126,10 @@ class ComposeServiceRuntimeSpec:
 
 
 class ComposePlanner:
+    """Compose 文本到服务计划的纯静态解析器。"""
+
     def __init__(self) -> None:
+        """创建解析日志器。"""
         self.logger = get_logger("agent.sandbox.compose")
 
     def inspect_text(
@@ -113,6 +138,11 @@ class ComposePlanner:
         *,
         compose_file: str,
     ) -> ComposePlan:
+        """解析并静态检查 Compose YAML。
+
+        限制文件大小、服务数量和名称格式；提取依赖条件并拒绝循环依赖。
+        本方法不访问 Docker，也不启动任何服务。
+        """
         self.logger.debug(
             "compose_parse_started",
             compose_file=compose_file,
@@ -226,6 +256,7 @@ class ComposePlanner:
                         or not _has_healthcheck(dependency_config)
                     )
                 ):
+                    # service_healthy 必须由同一文件显式声明 healthcheck。
                     issues.append(
                         ComposeIssue(
                             code="missing_dependency_healthcheck",
@@ -275,6 +306,7 @@ class ComposePlanner:
         compose_file: str,
         service_name: str,
     ) -> ComposeServiceRuntimeSpec:
+        """为单个已兼容服务生成最小运行规格。"""
         plan = self.inspect_text(content, compose_file=compose_file)
         planned = next(
             (
@@ -351,6 +383,7 @@ class ComposePlanner:
         compose_file: str,
         service_name: str,
     ) -> tuple[ComposeServiceRuntimeSpec, ...]:
+        """按依赖拓扑顺序返回目标服务及其依赖的运行规格。"""
         plan = self.inspect_text(content, compose_file=compose_file)
         services = {service.name: service for service in plan.services}
         target = services.get(service_name)
@@ -365,6 +398,7 @@ class ComposePlanner:
         visited: set[str] = set()
 
         def visit(name: str) -> None:
+            """深度优先访问依赖并检测兼容性，最终生成依赖优先顺序。"""
             if name in visited:
                 return
             service = services.get(name)
@@ -400,14 +434,17 @@ def _inspect_service(
     name: str,
     config: Mapping[str, Any],
 ) -> list[ComposeIssue]:
+    """检查单个服务的宿主机暴露面。"""
     issues: list[ComposeIssue] = []
 
     def add(code: str, message: str) -> None:
+        """为当前服务追加一条带稳定 code 的问题。"""
         issues.append(
             ComposeIssue(code=code, message=message, service=name)
         )
 
     if config.get("build") is not None:
+        # 构建逻辑必须走 ProjectImageBuilder，不能在 Compose 中隐式执行。
         add("unsupported_build", "当前计划不接受 Compose build 服务")
 
     image = config.get("image")
@@ -429,6 +466,7 @@ def _inspect_service(
     if config.get("devices"):
         add("devices", "禁止设备映射")
     if config.get("ports"):
+        # 不向宿主机开放端口，避免容器成为外部入口。
         add("ports", "禁止宿主机端口映射")
     if config.get("env_file"):
         add("env_file", "禁止 env_file 隐式加载凭据")
@@ -474,6 +512,7 @@ def _depends_on(
     service: str,
     issues: list[ComposeIssue],
 ) -> tuple[str, ...]:
+    """解析 depends_on 列表/映射，并拒绝不支持的依赖选项。"""
     if raw is None:
         return ()
     if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
@@ -545,6 +584,7 @@ def _environment_keys(
     service: str,
     issues: list[ComposeIssue],
 ) -> tuple[str, ...]:
+    """只提取环境变量名称，避免计划输出泄露值。"""
     values = _environment_values(raw, service, issues)
     return tuple(sorted(values))
 
@@ -554,6 +594,7 @@ def _environment_values(
     service: str,
     issues: list[ComposeIssue],
 ) -> dict[str, str]:
+    """解析显式环境变量，拒绝隐式继承宿主环境和动态插值。"""
     if raw is None:
         return {}
     result: dict[str, str] = {}
@@ -613,6 +654,7 @@ def _store_environment(
     service: str,
     issues: list[ComposeIssue],
 ) -> None:
+    """校验并保存单个环境变量值。"""
     if not _ENV_NAME.fullmatch(key):
         issues.append(
             ComposeIssue(
@@ -657,6 +699,7 @@ def _argv_value(
     field: str,
     issues: list[ComposeIssue],
 ) -> tuple[str, ...]:
+    """要求 command/entrypoint 使用显式 argv 数组，避免 shell 注入。"""
     if raw is None:
         return ()
     if (
@@ -682,6 +725,7 @@ def _argv_value(
 
 
 def _dependency_conditions(raw: Any) -> dict[str, str]:
+    """提取每项依赖的启动条件，默认 service_started。"""
     if raw is None:
         return {}
     if isinstance(raw, list):
@@ -706,6 +750,7 @@ def _dependency_conditions(raw: Any) -> dict[str, str]:
 
 
 def _has_healthcheck(config: Mapping[str, Any]) -> bool:
+    """判断服务是否声明了非 NONE 的 healthcheck。"""
     raw = config.get("healthcheck")
     if not isinstance(raw, Mapping) or raw.get("disable") is True:
         return False
@@ -720,6 +765,7 @@ def _parse_healthcheck(
     service: str,
     issues: list[ComposeIssue],
 ) -> ComposeHealthcheck | None:
+    """解析并限制健康检查命令、时长和重试次数。"""
     if raw is None:
         return None
     if not isinstance(raw, Mapping):
@@ -825,6 +871,7 @@ def _duration_seconds(
     issues: list[ComposeIssue],
     allow_zero: bool,
 ) -> float | None:
+    """解析 Compose 时长格式并限制在 0 到 86400 秒内。"""
     seconds: float | None = None
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         seconds = float(raw)
@@ -861,6 +908,7 @@ def _parse_restart_policy(
     service: str,
     issues: list[ComposeIssue],
 ) -> str | None:
+    """只允许不重启或 on-failure:1..5，拒绝无限重启。"""
     if raw is None or raw is False or raw == "no":
         return None
     if isinstance(raw, str):
@@ -883,12 +931,14 @@ def _parse_restart_policy(
 def _find_cycles(
     dependencies: Mapping[str, tuple[str, ...]],
 ) -> tuple[str, ...]:
+    """用三色 DFS 找出所有循环依赖节点。"""
     visiting: set[str] = set()
     visited: set[str] = set()
     cycle_nodes: set[str] = set()
     stack: list[str] = []
 
     def visit(node: str) -> None:
+        """用递归栈识别循环依赖节点。"""
         if node in visiting:
             start = stack.index(node)
             cycle_nodes.update(stack[start:])

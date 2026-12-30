@@ -1,3 +1,10 @@
+"""结构化 JSON 日志和敏感字段保护。
+
+日志事件名使用稳定英文键，展示文本可映射为中文；字段名保持英文，便于
+过滤和自动化分析。格式化前会脱敏敏感键并截断过长字符串，且业务代码
+不得把 Prompt、文件内容、Tool 参数值或模型输出正文放进日志字段。
+"""
+
 from __future__ import annotations
 
 import json
@@ -165,7 +172,10 @@ _EVENT_LABELS = {
 
 
 class JsonLogFormatter(logging.Formatter):
+    """把 LogRecord 渲染为单行 JSON。"""
+
     def format(self, record: logging.LogRecord) -> str:
+        """映射中文事件标签，合并结构化字段并序列化为 JSON。"""
         raw_event = getattr(record, "agent_event", record.getMessage())
         event = _EVENT_LABELS.get(raw_event, raw_event)
         fields = getattr(record, "agent_fields", {})
@@ -178,6 +188,7 @@ class JsonLogFormatter(logging.Formatter):
         if isinstance(fields, Mapping):
             for key, value in fields.items():
                 if value is not None and key != "event":
+                    # 统一在输出边界再次脱敏，避免调用方遗漏敏感字段。
                     payload[str(key)] = _safe_value(str(key), value)
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
@@ -191,15 +202,19 @@ class JsonLogFormatter(logging.Formatter):
 
 
 class StructuredLogger:
+    """绑定上下文字段的轻量日志适配器。"""
+
     def __init__(
         self,
         logger: logging.Logger,
         fields: Mapping[str, Any] | None = None,
     ) -> None:
+        """包装标准库 Logger，并保存不可变上下文字段副本。"""
         self._logger = logger
         self._fields = dict(fields or {})
 
     def bind(self, **fields: Any) -> StructuredLogger:
+        """返回合并了额外字段的新日志器，不修改原实例。"""
         return StructuredLogger(
             self._logger,
             {**self._fields, **fields},
@@ -207,6 +222,7 @@ class StructuredLogger:
 
     @property
     def debug_enabled(self) -> bool:
+        """允许调用方在昂贵字段构造前跳过 DEBUG 日志。"""
         return self._logger.isEnabledFor(logging.DEBUG)
 
     def bind_context(
@@ -218,6 +234,7 @@ class StructuredLogger:
         task_id: str | None = None,
         execution_id: str | None = None,
     ) -> StructuredLogger:
+        """绑定 trace/span/conversation/task/execution 关联字段。"""
         return self.bind(
             **{
                 key: value
@@ -233,12 +250,15 @@ class StructuredLogger:
         )
 
     def debug(self, event: str, **fields: Any) -> None:
+        """输出 DEBUG 事件。"""
         self._log(logging.DEBUG, event, fields)
 
     def info(self, event: str, **fields: Any) -> None:
+        """输出 INFO 事件。"""
         self._log(logging.INFO, event, fields)
 
     def warning(self, event: str, **fields: Any) -> None:
+        """输出 WARNING 事件。"""
         self._log(logging.WARNING, event, fields)
 
     def error(
@@ -248,6 +268,7 @@ class StructuredLogger:
         exc_info: bool = False,
         **fields: Any,
     ) -> None:
+        """输出 ERROR 事件，可选附带异常堆栈。"""
         self._log(logging.ERROR, event, fields, exc_info=exc_info)
 
     def _log(
@@ -258,6 +279,7 @@ class StructuredLogger:
         *,
         exc_info: bool = False,
     ) -> None:
+        """过滤低于阈值的日志，再以 extra 字段交给 Formatter。"""
         if not self._logger.isEnabledFor(level):
             return
         merged = {**self._fields, **fields}
@@ -278,6 +300,7 @@ def configure_logging(
     stream: TextIO | None = None,
     force: bool = False,
 ) -> None:
+    """配置 `agent` logger 的 JSON StreamHandler。"""
     normalized = level.upper()
     if normalized not in logging.getLevelNamesMapping():
         raise ValueError(f"未知日志级别: {level}")
@@ -288,6 +311,7 @@ def configure_logging(
     if not force:
         for handler in logger.handlers:
             if getattr(handler, "_agent_json_handler", False):
+                # 允许测试或 CLI 重复配置流和级别，而不累积重复处理器。
                 if isinstance(handler, logging.StreamHandler):
                     handler.setStream(target_stream)
                 handler.setLevel(normalized)
@@ -307,12 +331,15 @@ def get_logger(
     name: str = "agent",
     **context: Any,
 ) -> StructuredLogger:
+    """创建带上下文字段的 StructuredLogger。"""
     return StructuredLogger(logging.getLogger(name), context)
 
 
 def _safe_value(key: str, value: Any) -> Any:
+    """递归脱敏敏感键并限制字符串/序列长度。"""
     normalized_key = key.casefold().replace("-", "_")
     if (
+        # token 及敏感片段命中时只保留固定占位符，不尝试部分展示。
         normalized_key in {"token", "access_token", "refresh_token", "id_token"}
         or normalized_key.endswith("_token")
         or any(

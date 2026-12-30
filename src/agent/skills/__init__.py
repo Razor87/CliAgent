@@ -1,3 +1,5 @@
+"""Skill 管理模块公开接口。"""
+
 from .schemas import (
     LoadedSkill,
     SkillCallMode,

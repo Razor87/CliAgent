@@ -1,3 +1,10 @@
+"""进程重启后的执行状态恢复。
+
+恢复的目标是消除数据库中的歧义，而不是猜测外部副作用是否成功。
+停留 EXECUTING 的记录统一转 UNKNOWN；缺失的 Tool Result 用明确的
+“结果未知/不要自动重试”文本补齐，保证下一次模型请求的消息配对合法。
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -18,11 +25,15 @@ from agent.utils.logger import get_logger
 
 @dataclass(frozen=True, slots=True)
 class ExecutionRecoveryReport:
+    """本轮启动恢复处理过的执行和补齐结果。"""
+
     executions_marked_unknown: tuple[str, ...] = ()
     tool_results_synthesized: tuple[tuple[str, str], ...] = ()
 
 
 class ExecutionRecoveryService:
+    """扫描未完成执行并生成安全的恢复结果。"""
+
     def __init__(
         self,
         *,
@@ -31,6 +42,7 @@ class ExecutionRecoveryService:
         audit_sink: AuditSink,
         policy_version: str = "local",
     ) -> None:
+        """保存仓储、审计写入器和策略版本。"""
         self.execution_repository = execution_repository
         self.message_repository = message_repository
         self.audit_sink = audit_sink
@@ -38,6 +50,11 @@ class ExecutionRecoveryService:
         self.logger = get_logger("agent.storage.recovery")
 
     def recover(self) -> ExecutionRecoveryReport:
+        """执行启动恢复并写入相应审计事件。
+
+        对 EXECUTING 记录只转 UNKNOWN，不自动重跑；随后为每个未配对
+        tool call 生成显式未知结果，防止模型把缺失结果误判为成功。
+        """
         recovered: list[str] = []
         for record in self.execution_repository.list_incomplete():
             if record.status is not ExecutionStatus.EXECUTING:
@@ -122,6 +139,7 @@ class ExecutionRecoveryService:
 def _recovery_tool_result(
     record: ExecutionRecord | None,
 ) -> str:
+    """根据持久化执行状态生成不会诱导自动重试的恢复结果。"""
     if record is None:
         return (
             "ERROR[tool_outcome_unknown]: 进程重启前没有找到持久化执行记录，"

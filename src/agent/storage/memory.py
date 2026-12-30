@@ -1,3 +1,9 @@
+"""仓储协议的线程内存测试实现。
+
+这些实现不提供持久化或跨进程一致性，只用于单元测试验证状态机、
+审批消费和仓储契约。高风险执行不能把内存桩当成生产存储。
+"""
+
 from __future__ import annotations
 
 from dataclasses import replace
@@ -14,12 +20,13 @@ from agent.storage.interfaces import SkillInvocationRecord
 
 
 class InMemoryExecutionRepository:
-    """Contract-test stub. Not suitable for durable or high-risk execution."""
+    """内存执行仓储，仅用于契约测试。"""
 
     def __init__(self) -> None:
         self._records: dict[str, ExecutionRecord] = {}
 
     def create(self, record: ExecutionRecord) -> ExecutionRecord:
+        """创建唯一 execution_id 记录并补齐时间字段。"""
         if record.execution_id in self._records:
             raise ValueError(f"execution_id 已存在: {record.execution_id}")
         now = datetime.now(timezone.utc)
@@ -32,6 +39,7 @@ class InMemoryExecutionRepository:
         return stored
 
     def get(self, execution_id: str) -> ExecutionRecord | None:
+        """按执行 ID 查询记录。"""
         return self._records.get(execution_id)
 
     def transition(
@@ -45,6 +53,7 @@ class InMemoryExecutionRepository:
         owner_instance_id: str | None = None,
         lease_expires_at: datetime | None = None,
     ) -> ExecutionRecord:
+        """以 expected 为乐观锁前提转换状态并更新租约/终态。"""
         try:
             current = self._records[execution_id]
         except KeyError as exc:
@@ -89,6 +98,7 @@ class InMemoryExecutionRepository:
         conversation_id: str,
         tool_call_id: str,
     ) -> ExecutionRecord | None:
+        """返回会话中最近一次对应 model tool call 的执行记录。"""
         matches = [
             record
             for record in self._records.values()
@@ -112,6 +122,7 @@ class InMemoryExecutionRepository:
         backend_execution_id: str,
         backend_labels: dict[str, str],
     ) -> ExecutionRecord:
+        """把 Docker 等后端的外部资源 ID 和标签绑定到执行记录。"""
         try:
             current = self._records[execution_id]
         except KeyError as exc:
@@ -128,10 +139,14 @@ class InMemoryExecutionRepository:
 
 
 class InMemoryApprovalRepository:
+    """内存审批仓储，用于验证一次性消费和过期语义。"""
+
     def __init__(self) -> None:
+        """初始化空审批表。"""
         self._by_id: dict[str, ApprovalRequest] = {}
 
     def create(self, request: ApprovalRequest) -> ApprovalRequest:
+        """保存唯一 approval_id 的审批请求。"""
         if request.approval_id in self._by_id:
             raise ValueError(f"approval_id 已存在: {request.approval_id}")
         self._by_id[request.approval_id] = request
@@ -140,6 +155,7 @@ class InMemoryApprovalRepository:
     def get_by_execution(
         self, execution_id: str
     ) -> ApprovalRequest | None:
+        """返回绑定指定 execution_id 的审批记录。"""
         return next(
             (
                 request
@@ -157,6 +173,7 @@ class InMemoryApprovalRepository:
         target: ApprovalStatus,
         approved_by: str | None = None,
     ) -> ApprovalRequest:
+        """按白名单状态转换审批，并写入批准者和时间。"""
         try:
             current = self._by_id[approval_id]
         except KeyError as exc:
@@ -166,6 +183,7 @@ class InMemoryApprovalRepository:
                 f"审批状态冲突: expected={expected.value}, current={current.status.value}"
             )
         allowed = {
+            # APPROVED 只能再转为 EXPIRED 或被 consume 转为 CONSUMED。
             ApprovalStatus.PENDING: {
                 ApprovalStatus.APPROVED,
                 ApprovalStatus.REJECTED,
@@ -192,6 +210,7 @@ class InMemoryApprovalRepository:
         execution_id: str,
         approval_fingerprint: str,
     ) -> ApprovalRequest:
+        """原子消费一次已批准且未过期的审批；绑定信息不一致则拒绝。"""
         try:
             current = self._by_id[approval_id]
         except KeyError as exc:
@@ -211,6 +230,7 @@ class InMemoryApprovalRepository:
             raise ValueError("审批已过期")
         consumed = replace(
             current,
+            # CONSUMED 是终态，确保审批不能用于后续重试或其他执行。
             status=ApprovalStatus.CONSUMED,
             consumed_at=now,
         )
@@ -219,16 +239,21 @@ class InMemoryApprovalRepository:
 
 
 class InMemorySkillInvocationRepository:
+    """内存 Skill 调用记录仓储。"""
+
     def __init__(self) -> None:
+        """初始化空记录列表。"""
         self.records: list[SkillInvocationRecord] = []
 
     def record(self, invocation: SkillInvocationRecord) -> int:
+        """追加调用记录并返回一基序号。"""
         self.records.append(invocation)
         return len(self.records)
 
     def list_by_execution(
         self, execution_id: str
     ) -> tuple[SkillInvocationRecord, ...]:
+        """返回某次执行关联的所有 Skill 调用记录。"""
         return tuple(
             item
             for item in self.records

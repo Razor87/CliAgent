@@ -1,3 +1,5 @@
+"""SQLite 会话消息持久化与未配对工具调用检测。"""
+
 from __future__ import annotations
 
 import json
@@ -13,10 +15,14 @@ from agent.storage.database import Database
 
 
 class SQLiteMessageRepository:
+    """把领域 Message 映射到 messages 表并保持会话顺序。"""
+
     def __init__(self, database: Database) -> None:
+        """注入数据库访问对象。"""
         self.database = database
 
     def append(self, conversation_id: str, message: Message) -> int:
+        """在单个事务中追加消息并返回 sequence_no。"""
         now = datetime.now(timezone.utc).isoformat()
         tool_calls_json = (
             json.dumps(
@@ -36,6 +42,7 @@ class SQLiteMessageRepository:
             else None
         )
         with self.database.transaction() as connection:
+            # 先用 INSERT OR IGNORE 确保父会话存在，再计算下一条顺序号。
             connection.execute(
                 """
                 INSERT OR IGNORE INTO conversations(
@@ -99,6 +106,7 @@ class SQLiteMessageRepository:
         return sequence
 
     def list(self, conversation_id: str) -> tuple[Message, ...]:
+        """按 sequence_no 升序读取会话历史。"""
         connection = self.database.connect()
         try:
             rows = connection.execute(
@@ -117,6 +125,7 @@ class SQLiteMessageRepository:
     def list_unpaired_tool_calls(
         self,
     ) -> tuple[tuple[str, str], ...]:
+        """扫描全部消息，找出 Assistant 提出但还没有 Tool Result 的调用。"""
         connection = self.database.connect()
         try:
             rows = connection.execute(
@@ -143,6 +152,7 @@ class SQLiteMessageRepository:
             if role is Role.ASSISTANT:
                 raw_calls = row["tool_calls_json"]
                 if raw_calls:
+                    # 新的 Assistant 工具轮会替换上一条未完成的 pending 集合。
                     current_pending = [
                         str(item["id"])
                         for item in json.loads(raw_calls)
@@ -153,6 +163,7 @@ class SQLiteMessageRepository:
             elif role is Role.TOOL and row["tool_call_id"]:
                 tool_call_id = str(row["tool_call_id"])
                 if tool_call_id in current_pending:
+                    # 只有与当前 pending 配对的 Tool 消息才消耗待回填 ID。
                     current_pending.remove(tool_call_id)
         if current_conversation is not None:
             pending[current_conversation] = current_pending
@@ -165,6 +176,7 @@ class SQLiteMessageRepository:
 
 
 def _row_to_message(row) -> Message:
+    """把数据库行还原为不可变 Message，并兼容旧记录的 NULL 字段。"""
     raw_calls = row["tool_calls_json"]
     tool_calls: list[ToolCall] = []
     if raw_calls:

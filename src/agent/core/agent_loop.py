@@ -1,3 +1,13 @@
+"""Agent 的核心执行循环。
+
+AgentLoop 负责在“模型请求 -> 工具执行 -> 工具结果回填 -> 再次请求”之间
+推进，直到模型正常结束、进入明确终态或达到最大迭代次数。它统一处理：
+上下文预算与裁剪、模型错误重试、任务取消/超时、消息配对和终止原因策略。
+
+安全授权和具体工具执行不在这里实现；每次工具调用都交给 ToolExecutor，
+从而保证所有副作用都经过同一安全与审计边界。
+"""
+
 from __future__ import annotations
 
 import time
@@ -33,6 +43,8 @@ from .model_retry import ModelRetryPolicy
 
 @dataclass(frozen=True, slots=True)
 class AgentRunResult:
+    """一次 Agent 运行的最终结果和可展示提示。"""
+
     response: ModelResponse
     iterations: int
     completed: bool
@@ -42,6 +54,8 @@ class AgentRunResult:
 
 
 class AgentLoop:
+    """单任务 Agent 执行状态机。"""
+
     def __init__(
         self,
         *,
@@ -59,6 +73,7 @@ class AgentLoop:
         task_timeout_seconds: float | None = 1800.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """初始化循环约束和可注入的时间/睡眠依赖，便于确定性测试。"""
         if max_iterations <= 0:
             raise ValueError("max_iterations 必须大于 0")
         self.adapter = adapter
@@ -83,6 +98,11 @@ class AgentLoop:
         )
 
     def run(self, prompt: str) -> AgentRunResult:
+        """执行一条用户提示，并保证任务结束时清理工具任务上下文。
+
+        如果调用方没有提供 TaskBudget 或 trace_id，会在这里补齐；取消异常
+        被转换成明确的 CANCELLED_BY_USER 结果，而不是向 CLI 泄漏内部异常。
+        """
         if self.tool_context.task_budget is None:
             deadline = (
                 None
@@ -123,6 +143,7 @@ class AgentLoop:
                 )
                 return result
             except TaskCancelledError:
+                # 取消也要写入一条 OMIT 的终止标记，便于审计和恢复。
                 self.logger.info("agent_run_cancelled")
                 response = _cancelled_response()
                 self._record_terminal_marker(response)
@@ -135,9 +156,11 @@ class AgentLoop:
                     task_id=self.tool_context.task_id,
                 )
         finally:
+            # 无论成功、失败或取消，都结束本任务的临时工具状态。
             self.tool_executor.close_task(self.tool_context.task_id)
 
     def _run_loop(self) -> AgentRunResult:
+        """按迭代推进模型与工具，并执行终止原因策略。"""
         tools = self.tool_executor.tool_definitions()
 
         for iteration in range(1, self.max_iterations + 1):
@@ -150,6 +173,7 @@ class AgentLoop:
                 tool_definition_count=len(tools),
             )
             base_request = ModelRequest(
+                # 上下文选择器在请求前移除被标记为 OMIT 的无效轮次。
                 messages=select_context_messages(
                     self.system_messages + self.message_manager.messages
                 ),
@@ -182,6 +206,7 @@ class AgentLoop:
             )
 
             if response.finish_reason is FinishReason.TOOL_CALLS:
+                # 工具调用必须完整且可解析；不完整时不执行任何部分调用。
                 if (
                     response.tool_calls_state is not OutputState.COMPLETE
                     or not response.tool_calls
@@ -203,6 +228,7 @@ class AgentLoop:
                     provider_metadata=_terminal_provider_metadata(response),
                 )
                 for call in response.tool_calls:
+                    # 逐个执行并在每次返回后立即回填 Tool Result，保持配对顺序。
                     self.logger.debug(
                         "tool_call_started",
                         tool_name=call.name,
@@ -229,6 +255,7 @@ class AgentLoop:
                 continue
 
             if response.finish_reason is FinishReason.STOP:
+                # 正常 stop 但正文不完整时，不把它当成可复用历史。
                 if response.content_state is not OutputState.COMPLETE:
                     self._record_terminal_marker(response)
                     return self._incomplete_result(
@@ -251,6 +278,7 @@ class AgentLoop:
                 )
 
             if response.finish_reason is FinishReason.LENGTH:
+                # LENGTH 保留已生成文本，但标记 continuation_only/truncated。
                 has_content = bool(response.content)
                 self.message_manager.add_assistant(
                     content=response.content or None,
@@ -285,6 +313,11 @@ class AgentLoop:
         self,
         base_request: ModelRequest,
     ) -> ModelResponse:
+        """在上下文超窗时最多再裁剪一次并重试模型请求。
+
+        只有响应没有产生正文/推理内容时才允许该内部重试；已经输出的内容
+        不再重放，防止用户看到重复片段。
+        """
         attempts = 2 if self.context_manager is not None else 1
         response: ModelResponse | None = None
         for attempt in range(attempts):
@@ -296,6 +329,7 @@ class AgentLoop:
                 )
             )
             if attempt > 0 and omitted_units == 0:
+                # 没有更多可裁剪单元时，直接返回上一轮的明确错误结果。
                 assert response is not None
                 return response
             response = self._call_model(
@@ -321,6 +355,7 @@ class AgentLoop:
         budget: RequestTokenBudget | None,
         counter: TokenCounter | None,
     ) -> ModelResponse:
+        """调用模型并按 ModelRetryPolicy 控制有限重试。"""
         for attempt in range(self.model_retry.max_attempts):
             remaining = self._ensure_task_active()
             emitted_output = False
@@ -335,7 +370,9 @@ class AgentLoop:
             )
 
             def on_delta(delta) -> None:
+                """记录是否已输出片段，再转交上层流式回调。"""
                 nonlocal emitted_output
+                # 一旦收到任何增量，后续模型错误就不再自动重试。
                 emitted_output = True
                 if self.on_delta is not None:
                     self.on_delta(delta)
@@ -372,6 +409,7 @@ class AgentLoop:
                     failed_attempt=attempt,
                 )
                 if remaining is not None and delay >= remaining:
+                    # 退避时间本身已经耗尽任务预算时，不再无意义等待。
                     raise TaskTimeoutError(
                         "模型重试等待将超过任务总时间预算"
                     ) from error
@@ -389,6 +427,7 @@ class AgentLoop:
                 and budget is not None
                 and response.usage is not None
             ):
+                # 用供应商实际 usage 校准本地 tokenizer，供后续预算估算使用。
                 counter.record_usage(
                     self.adapter.config.config_id,
                     estimated_input_tokens=budget.estimated_input_tokens,
@@ -398,6 +437,7 @@ class AgentLoop:
         raise AssertionError("模型重试循环不应无返回")
 
     def _ensure_task_active(self) -> float | None:
+        """在每次模型或工具边界检查取消/截止时间，返回剩余秒数。"""
         budget = self.tool_context.task_budget
         if budget is None:
             return None
@@ -419,6 +459,7 @@ class AgentLoop:
         TokenCounter | None,
         int,
     ]:
+        """准备满足上下文窗口的最终 ModelRequest，并返回预算元数据。"""
         budget = None
         counter = self.token_counter
         if self.context_manager is not None:
@@ -461,6 +502,7 @@ class AgentLoop:
                 request,
             )
             if not budget.fits:
+                # 没有 ContextManager 时不能安全裁剪，超预算必须 fail closed。
                 raise AgentError(
                     "模型请求超过上下文预算: "
                     f"required={budget.total_tokens}, "
@@ -469,6 +511,7 @@ class AgentLoop:
         return request, budget, counter, 0
 
     def _record_terminal_marker(self, response: ModelResponse) -> None:
+        """记录不进入上下文的终止标记，以保留审计信息而不污染对话。"""
         self.message_manager.add_assistant(
             content=None,
             context_policy=MessageContextPolicy.OMIT,
@@ -481,6 +524,7 @@ class AgentLoop:
         self,
         error: ModelCallError,
     ) -> None:
+        """记录模型调用失败分类；失败轮次不对后续请求回放。"""
         self.message_manager.add_assistant(
             content=None,
             context_policy=MessageContextPolicy.OMIT,
@@ -494,6 +538,7 @@ class AgentLoop:
         iteration: int,
         notice: str,
     ) -> AgentRunResult:
+        """构造非正常完成但仍可展示部分结果的返回值。"""
         return AgentRunResult(
             response=response,
             iterations=iteration,
@@ -507,12 +552,14 @@ class AgentLoop:
 def _terminal_provider_metadata(
     response: ModelResponse,
 ) -> dict[str, object]:
+    """提取只用于审计的供应商终止元数据。"""
     if response.raw_finish_reason is None:
         return {}
     return {"raw_finish_reason": response.raw_finish_reason}
 
 
 def _finish_reason_notice(response: ModelResponse) -> str:
+    """把统一终止原因转换为面向用户的中文提示。"""
     reason = response.finish_reason
     if reason is FinishReason.LENGTH:
         return "模型输出达到长度上限，可发送“继续”延续本轮输出"
@@ -533,6 +580,7 @@ def _finish_reason_notice(response: ModelResponse) -> str:
 
 
 def _cancelled_response() -> ModelResponse:
+    """构造本地取消时的空响应，避免把上游中止误判为正常完成。"""
     return ModelResponse(
         content="",
         reasoning_content=None,

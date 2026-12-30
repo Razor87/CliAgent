@@ -1,3 +1,11 @@
+"""工具调用执行编排和安全执行状态机。
+
+ToolExecutor 是模型工具请求与真实副作用之间的唯一通道。它按固定顺序
+完成参数校验、资源解析、SecurityManager 授权、审批、资源复核、高风险
+执行前审计、状态预留、实际执行、输出脱敏和结果审计。任何一步失败都
+转为明确的拒绝/取消/失败状态，不允许绕过授权直接执行。
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -54,6 +62,8 @@ from .spec import (
 
 
 class ToolExecutor:
+    """执行工具调用并维护 ExecutionRecord 的完整生命周期。"""
+
     def __init__(
         self,
         registry: ToolRegistry,
@@ -68,6 +78,7 @@ class ToolExecutor:
         instance_id: str = "local",
         execution_lease_seconds: int = 900,
     ) -> None:
+        """保存安全、审计、仓储和沙箱依赖，校验实例与租约参数。"""
         if not instance_id:
             raise ValueError("instance_id 不能为空")
         if execution_lease_seconds <= 0:
@@ -86,9 +97,11 @@ class ToolExecutor:
         self.logger = get_logger("agent.tool_executor")
 
     def tool_definitions(self) -> tuple[ToolDefinition, ...]:
+        """返回发送给模型的工具 Schema 列表。"""
         return self.registry.definitions()
 
     def close_task(self, task_id: str | None) -> None:
+        """释放任务拥有的沙箱会话、Compose 服务和隔离副本。"""
         if task_id and self.sandbox_runner is not None:
             self.sandbox_runner.close_task(task_id)
 
@@ -97,6 +110,7 @@ class ToolExecutor:
         tool_call: ToolCall,
         context: ToolContext,
     ) -> ToolResult:
+        """执行一次工具调用，并在结束后记录 Skill 脚本调用。"""
         result = self._execute(tool_call, context)
         self._record_skill_invocation(tool_call, context, result)
         return result
@@ -106,6 +120,11 @@ class ToolExecutor:
         tool_call: ToolCall,
         context: ToolContext,
     ) -> ToolResult:
+        """按 fail-closed 顺序执行工具调用。
+
+        函数前半部分只做检查与预留，不产生业务副作用；只有授权、审批消费
+        和高风险审计屏障全部完成后，才进入 handler 或 SandboxRunner。
+        """
         execution_id = str(uuid4())
         logical_call_id = str(uuid4())
         idempotency_key = _idempotency_key(
@@ -143,6 +162,7 @@ class ToolExecutor:
             )
         )
         stop_reason = _task_stop_reason(context)
+        # 任务已取消/超时时，连未知工具和参数校验都不继续。
         if stop_reason is not None:
             error_code, reason = stop_reason
             return self._cancel_for_task(
@@ -234,6 +254,7 @@ class ToolExecutor:
             has_approval=decision.approval is not None,
         )
         if decision.effect is DecisionEffect.REQUIRE_APPROVAL:
+            # 审批请求先持久化，审批结果只对当前 execution_id 生效。
             denied = self._request_approval(
                 decision,
                 execution_id=execution_id,
@@ -288,6 +309,7 @@ class ToolExecutor:
                 context=context,
             )
         if revalidated_resources != resources:
+            # 审批等待期间文件内容/范围变化时，旧授权立即失效。
             self._expire_approved_approval(decision)
             return self._cancel_for_task(
                 execution_id=execution_id,
@@ -334,6 +356,7 @@ class ToolExecutor:
                     error_code="approval_unavailable",
                 )
             try:
+                # 条件 UPDATE 原子消费审批，避免一次批准被多个执行复用。
                 self.approval_repository.consume(
                     decision.approval.approval_id,
                     execution_id=execution_id,
@@ -378,6 +401,7 @@ class ToolExecutor:
         )
         if spec.risk is ToolRisk.HIGH:
             try:
+                # 高风险操作必须先成功落审计，再允许进入 EXECUTING。
                 self._audit(
                     event_type="high_risk_pre_execution",
                     execution_id=execution_id,
@@ -467,6 +491,7 @@ class ToolExecutor:
                 error_code: str | None = None
                 terminal_status = ExecutionStatus.SUCCEEDED
             elif spec.execution_mode is ExecutionMode.SANDBOX:
+                # Handler 只能返回 SandboxCommand；真正执行由受控 Runner 完成。
                 if self.sandbox_runner is None:
                     raise SandboxUnavailableError("Sandbox Runner 未配置")
                 if not isinstance(handler_output, SandboxCommand):
@@ -516,6 +541,7 @@ class ToolExecutor:
                     and not sandbox_result.output_truncated
                 )
                 if sandbox_result.timed_out:
+                    # 超时可能已经产生副作用，因此终态必须保留为 UNKNOWN。
                     error_code = "sandbox_timeout"
                     terminal_status = ExecutionStatus.UNKNOWN
                 elif sandbox_result.output_truncated:
@@ -548,6 +574,7 @@ class ToolExecutor:
             OSError,
             SandboxError,
         ) as exc:
+            # 本地 handler 或沙箱基础设施异常统一失败，错误文本先脱敏。
             safe_error = self.output_guard.sanitize(str(exc))
             summary = _result_summary(safe_error)
             self.execution_repository.transition(
@@ -644,6 +671,7 @@ class ToolExecutor:
         span_id: str | None,
         context: ToolContext,
     ) -> ToolResult:
+        """把任务取消/超时转换成终态 CANCELLED，并记录审计。"""
         safe_reason = self.output_guard.sanitize(reason)
         self.execution_repository.transition(
             execution_id,
@@ -674,6 +702,7 @@ class ToolExecutor:
         self,
         decision: AuthorizationDecision,
     ) -> None:
+        """尽力把已批准但未消费的审批转为过期；状态冲突时保持原状。"""
         approval = decision.approval
         if (
             approval is None
@@ -696,6 +725,7 @@ class ToolExecutor:
         context: ToolContext,
         result: ToolResult,
     ) -> None:
+        """为 run_skill_script 记录快照哈希、脚本路径和成功/失败状态。"""
         if (
             tool_call.name != "run_skill_script"
             or self.skill_invocation_repository is None
@@ -731,6 +761,11 @@ class ToolExecutor:
         span_id: str | None = None,
         context: ToolContext | None = None,
     ) -> ToolResult | None:
+        """持久化审批请求并等待用户输入。
+
+        只有 APPROVED 才返回 None 继续执行；拒绝、过期、异常或审批通道缺失
+        都会转成 DENY 结果，默认不执行。
+        """
         approval = decision.approval
         if (
             approval is None
@@ -763,6 +798,7 @@ class ToolExecutor:
         try:
             status = self.approval_manager.request_approval(approval)
         except Exception:
+            # 审批交互异常不能视为批准。
             status = ApprovalStatus.REJECTED
         self.logger.debug(
             "approval_response_received",
@@ -822,6 +858,7 @@ class ToolExecutor:
         span_id: str | None = None,
         context: ToolContext | None = None,
     ) -> ToolResult:
+        """记录执行 PENDING -> DENIED 及拒绝审计。"""
         safe_reason = self.output_guard.sanitize(reason)
         self.execution_repository.transition(
             execution_id,
@@ -861,6 +898,7 @@ class ToolExecutor:
         span_id: str | None = None,
         context: ToolContext | None = None,
     ) -> None:
+        """写入一条审计事件并输出不含正文的日志摘要。"""
         self.audit_sink.record(
             AuditEvent(
                 event_type=event_type,
@@ -898,6 +936,7 @@ class ToolExecutor:
 
 
 def _format_sandbox_result(result: SandboxResult) -> str:
+    """把结构化沙箱结果格式化为模型可读文本。"""
     parts = [
         f"exit_code={result.exit_code}",
         f"timed_out={str(result.timed_out).lower()}",
@@ -915,6 +954,7 @@ def _format_sandbox_result(result: SandboxResult) -> str:
 def _task_stop_reason(
     context: ToolContext,
 ) -> tuple[str, str] | None:
+    """返回任务取消或超时的错误码和原因；仍可继续时返回 None。"""
     budget = context.task_budget
     if budget is None:
         return None
@@ -927,6 +967,7 @@ def _task_stop_reason(
 
 
 def _result_summary(content: str, *, limit: int = 512) -> str | None:
+    """生成有上限的执行结果摘要，供持久化记录使用。"""
     if not content:
         return None
     if len(content) <= limit:
@@ -938,6 +979,7 @@ def _result_summary(content: str, *, limit: int = 512) -> str | None:
 def _remaining_task_seconds(
     context: ToolContext,
 ) -> float | None:
+    """把任务剩余时间传给沙箱 Runner，确保命令受总截止时间约束。"""
     budget = context.task_budget
     if budget is None:
         return None
@@ -950,6 +992,7 @@ def _idempotency_key(
     context: ToolContext,
     logical_call_id: str,
 ) -> str | None:
+    """对调用作用域、工具名和参数生成稳定 JSON 哈希；不可序列化时返回 None。"""
     try:
         canonical = json.dumps(
             {

@@ -1,3 +1,5 @@
+"""隔离副本变更的预览和受控应用工具。"""
+
 from __future__ import annotations
 
 import json
@@ -22,9 +24,11 @@ def register_sandbox_diff_tools(
     runner: SandboxRunner,
     enable_apply: bool = False,
 ) -> None:
+    """注册只读预览工具，并在允许写回时注册审批后的应用工具。"""
     def resolve_workspace(
         arguments: Mapping[str, Any], context: ToolContext
     ) -> ResourceSet:
+        """解析当前任务授权工作区。"""
         resource = context.resource_guard.normalize_relative(
             ".",
             workspace_root=context.workspace_root,
@@ -32,6 +36,7 @@ def register_sandbox_diff_tools(
         return ResourceSet((resource,))
 
     def preview(invocation: ToolInvocation) -> str:
+        """返回隔离副本相对基线的变更方案，不修改宿主文件。"""
         if not invocation.context.task_id:
             raise ToolExecutionError("当前调用缺少 task_id")
         try:
@@ -57,6 +62,7 @@ def register_sandbox_diff_tools(
         )
 
     def apply(invocation: ToolInvocation) -> str:
+        """应用用户明确选中的变更路径，失败时由 Runner 事务回滚。"""
         if not invocation.context.task_id:
             raise ToolExecutionError("当前调用缺少 task_id")
         raw_paths = invocation.arguments["paths"]

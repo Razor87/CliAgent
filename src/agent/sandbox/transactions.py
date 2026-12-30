@@ -1,3 +1,10 @@
+"""隔离副本变更应用到宿主工作区时的文件事务。
+
+每个变更先在事务目录保存原始文件备份和哈希日志，再逐项应用到源目录。
+应用失败时按相反顺序恢复；进程崩溃后 recovery 会读取日志尝试回滚。
+所有目标路径仍须经过 ResourceGuard，不能借事务绕过工作区边界。
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -18,12 +25,16 @@ from .types import WorkspaceChange, WorkspaceChangeType
 
 @dataclass(frozen=True, slots=True)
 class ChangeBackup:
+    """回滚一条变更所需的原始内容。"""
+
     relative_path: str
     existed: bool
     data: bytes | None
 
 
 class PreparedTransaction:
+    """已写入备份和 journal、等待提交或回滚的事务。"""
+
     def __init__(
         self,
         manager: "TransactionManager",
@@ -31,12 +42,17 @@ class PreparedTransaction:
         journal: dict,
         resource_guard: ResourceGuard,
     ) -> None:
+        """保存事务目录、日志和用于安全回滚的资源守卫。"""
         self.manager = manager
         self.directory = directory
         self.journal = journal
         self.resource_guard = resource_guard
 
     def commit(self) -> None:
+        """先标记 committed，再尝试删除事务目录。
+
+        删除失败不影响提交结果，下次启动恢复会识别 committed 并清理目录。
+        """
         self.manager.logger.debug(
             "file_transaction_commit_started",
             transaction_id=self.journal.get("transaction_id"),
@@ -56,6 +72,7 @@ class PreparedTransaction:
         )
 
     def rollback(self) -> None:
+        """恢复备份；回滚失败时保留 rollback_failed 日志供人工处理。"""
         self.manager.logger.debug(
             "file_transaction_rollback_started",
             transaction_id=self.journal.get("transaction_id"),
@@ -93,7 +110,10 @@ class PreparedTransaction:
 
 
 class TransactionManager:
+    """创建、日志化和恢复文件事务。"""
+
     def __init__(self, root: Path) -> None:
+        """固定事务根目录，所有清理都限制在该目录下。"""
         self.root = Path(root).resolve()
         self.logger = get_logger("agent.storage.transactions")
 
@@ -106,6 +126,7 @@ class TransactionManager:
         backups: list[ChangeBackup],
         resource_guard: ResourceGuard,
     ) -> PreparedTransaction:
+        """为选中的变更创建完整备份和原子写入的 journal。"""
         self.logger.debug(
             "file_transaction_prepare_started",
             task_key=task_key,
@@ -113,6 +134,7 @@ class TransactionManager:
             backup_count=len(backups),
         )
         if len(changes) != len(backups):
+            # 每个变更必须有且仅有一份回滚材料。
             raise SandboxError("事务变更与备份数量不一致")
         self.root.mkdir(parents=True, exist_ok=True)
         transaction_id = str(uuid4())
@@ -162,6 +184,7 @@ class TransactionManager:
         )
 
     def recover_all(self, resource_guard: ResourceGuard) -> int:
+        """启动时回滚所有未完成的 prepared 事务，返回恢复数量。"""
         if not self.root.exists():
             self.logger.debug("file_transaction_recovery_skipped")
             return 0
@@ -185,6 +208,7 @@ class TransactionManager:
                     raise SandboxError("不支持的 transaction journal 版本")
                 status = journal.get("status")
                 if status in {"committed", "rolled_back"}:
+                    # 已终结事务只需清理残留目录，不再改动业务文件。
                     self._remove_directory(directory)
                     continue
                 _rollback_journal(
@@ -215,6 +239,7 @@ class TransactionManager:
         return recovered
 
     def _write_journal(self, directory: Path, journal: dict) -> None:
+        """通过临时文件 + replace 原子更新 journal.json。"""
         path = directory / "journal.json"
         temp = directory / f".journal-{uuid4().hex}.tmp"
         temp.write_text(
@@ -229,6 +254,7 @@ class TransactionManager:
         os.replace(temp, path)
 
     def _remove_directory(self, directory: Path) -> None:
+        """删除事务目录，但拒绝清理根目录之外的目标。"""
         target = Path(directory).resolve()
         if target.parent != self.root:
             raise SandboxError("拒绝清理事务根目录之外的路径")
@@ -242,6 +268,7 @@ def _rollback_journal(
     transaction_dir: Path,
     resource_guard: ResourceGuard,
 ) -> None:
+    """逆序回滚日志中的全部条目，并汇总失败项。"""
     source_root = Path(journal["source_root"]).resolve()
     entries = journal.get("entries")
     if not isinstance(entries, list):
@@ -268,6 +295,7 @@ def _rollback_entry(
     transaction_dir: Path,
     resource_guard: ResourceGuard,
 ) -> None:
+    """按变更类型回滚一个文件，并检测宿主文件是否被外部修改。"""
     relative_path = entry["relative_path"]
     change_type = WorkspaceChangeType(entry["change_type"])
     before_existed = bool(entry["before_existed"])
@@ -276,6 +304,7 @@ def _rollback_entry(
     target = source_root.joinpath(*Path(relative_path).parts)
 
     if target.is_symlink():
+        # 回滚也不能跟随后来替换的符号链接。
         raise SandboxError("目标已变为符号链接，拒绝自动恢复")
     if change_type is WorkspaceChangeType.ADDED:
         if not target.exists():
@@ -283,6 +312,7 @@ def _rollback_entry(
         if not target.is_file():
             raise SandboxError("新增目标已变为非普通文件")
         if _sha256(target) != after_hash:
+            # 新增文件已被外部编辑时，自动删除可能破坏用户内容。
             raise SandboxError("新增目标被外部修改，拒绝删除")
         resource = resource_guard.normalize_write_target(
             relative_path,
@@ -300,6 +330,7 @@ def _rollback_entry(
         if change_type is WorkspaceChangeType.DELETED:
             raise SandboxError("删除目标被外部重新创建")
         if current_hash != after_hash:
+            # 只回滚仍保持“应用后哈希”的文件，拒绝覆盖并发修改。
             raise SandboxError("修改目标被外部修改")
 
     if not before_existed:
@@ -323,6 +354,7 @@ def _rollback_entry(
 
 
 def _sha256(path: Path) -> str:
+    """计算文件 SHA-256，用于回滚前安全核对。"""
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(65536), b""):

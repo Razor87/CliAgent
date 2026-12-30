@@ -1,3 +1,10 @@
+"""SQLite 工具执行记录和执行状态机持久化。
+
+transition 使用 expected 条件的 UPDATE 实现乐观锁；EXECUTING 记录保存
+owner 与租约，终态清空租约。backend_* 字段用于在 Agent 崩溃后找回外部
+Docker 容器或远程执行资源。
+"""
+
 from __future__ import annotations
 
 import json
@@ -15,11 +22,15 @@ from agent.utils.logger import get_logger
 
 
 class SQLiteExecutionRepository:
+    """ExecutionRecord 的 SQLite 仓储。"""
+
     def __init__(self, database: Database) -> None:
+        """注入数据库并创建执行日志器。"""
         self.database = database
         self.logger = get_logger("agent.storage.execution")
 
     def create(self, record: ExecutionRecord) -> ExecutionRecord:
+        """创建执行记录，并在需要时自动补齐父会话行。"""
         now = datetime.now(timezone.utc)
         stored = replace(
             record,
@@ -28,6 +39,7 @@ class SQLiteExecutionRepository:
         )
         with self.database.transaction() as connection:
             if stored.conversation_id:
+                # conversation_id 外键要求父会话先存在。
                 now_text = stored.created_at.isoformat()
                 connection.execute(
                     """
@@ -101,6 +113,7 @@ class SQLiteExecutionRepository:
         return stored
 
     def get(self, execution_id: str) -> ExecutionRecord | None:
+        """按 execution_id 查询单条执行记录。"""
         connection = self.database.connect()
         try:
             row = connection.execute(
@@ -122,6 +135,11 @@ class SQLiteExecutionRepository:
         owner_instance_id: str | None = None,
         lease_expires_at: datetime | None = None,
     ) -> ExecutionRecord:
+        """在乐观锁条件下转换执行状态。
+
+        expected 必须与当前数据库状态一致，目标状态还必须通过领域状态机
+        白名单；进入终态时清空租约并记录完成时间。
+        """
         now = datetime.now(timezone.utc)
         with self.database.transaction() as connection:
             row = connection.execute(
@@ -146,9 +164,11 @@ class SQLiteExecutionRepository:
             started = current.started_at
             finished = current.finished_at
             if target is ExecutionStatus.EXECUTING:
+                # 首次进入执行态时写开始时间，并由调用方设置租约。
                 started = started or now
                 lease = lease_expires_at
             elif target in INACTIVE_EXECUTION_STATUSES:
+                # 终态不再需要租约。
                 lease = None
                 finished = finished or now
             cursor = connection.execute(
@@ -178,6 +198,7 @@ class SQLiteExecutionRepository:
                 ),
             )
             if cursor.rowcount != 1:
+                # 条件 UPDATE 未命中说明记录被并发修改。
                 raise RuntimeError("并发状态更新冲突")
         self.logger.debug(
             "execution_state_transitioned",
@@ -204,6 +225,7 @@ class SQLiteExecutionRepository:
         conversation_id: str,
         tool_call_id: str,
     ) -> ExecutionRecord | None:
+        """定位同会话中最近一次对应模型 tool_call 的执行记录。"""
         connection = self.database.connect()
         try:
             row = connection.execute(
@@ -221,6 +243,7 @@ class SQLiteExecutionRepository:
         return None if row is None else _row_to_record(row)
 
     def list_incomplete(self) -> tuple[ExecutionRecord, ...]:
+        """列出需要启动恢复的 EXECUTING 和 UNKNOWN 记录。"""
         connection = self.database.connect()
         try:
             rows = connection.execute(
@@ -252,6 +275,7 @@ class SQLiteExecutionRepository:
         backend_execution_id: str,
         backend_labels: dict[str, str],
     ) -> ExecutionRecord:
+        """把外部后端资源 ID 和核对标签绑定到执行记录。"""
         now = datetime.now(timezone.utc).isoformat()
         with self.database.transaction() as connection:
             cursor = connection.execute(
@@ -293,6 +317,7 @@ class SQLiteExecutionRepository:
 
 
 def _row_to_record(row) -> ExecutionRecord:
+    """把 SQLite 行还原为完整 ExecutionRecord。"""
     return ExecutionRecord(
         execution_id=row["execution_id"],
         tool_name=row["tool_name"],
@@ -318,8 +343,10 @@ def _row_to_record(row) -> ExecutionRecord:
 
 
 def _iso(value: datetime | None) -> str | None:
+    """把可选 datetime 序列化为 ISO 字符串。"""
     return None if value is None else value.isoformat()
 
 
 def _from_iso(value: str | None) -> datetime | None:
+    """解析可空 ISO 时间字符串。"""
     return None if not value else datetime.fromisoformat(value)

@@ -1,3 +1,10 @@
+"""Compose 静态检查和受控依赖服务启动工具。
+
+inspect 工具只解析文件，绝不执行 docker compose；start 工具只允许启用
+策略兼容的固定 digest 服务，要求审批，并在依赖启动失败时回滚本次新建
+服务。环境变量和镜像信息不会把宿主机凭据带入容器。
+"""
+
 from __future__ import annotations
 
 import json
@@ -33,6 +40,7 @@ def _resolve_workspace(
     arguments: Mapping[str, Any],
     context: ToolContext,
 ) -> ResourceSet:
+    """解析工作区和显式 Compose 文件，必要时附带目标服务解析结果。"""
     resources = [
         context.resource_guard.normalize_relative(
             ".",
@@ -89,6 +97,7 @@ def _resolve_workspace(
 
 
 def _inspect_compose(invocation: ToolInvocation) -> str:
+    """只读生成 Compose 静态计划，不启动容器。"""
     content, relative = _read_compose(invocation)
     plan = ComposePlanner().inspect_text(
         content,
@@ -104,6 +113,7 @@ def _inspect_compose(invocation: ToolInvocation) -> str:
 def _read_compose(
     invocation: ToolInvocation,
 ) -> tuple[str, str]:
+    """从已解析资源中读取 Compose 文件内容。"""
     return _read_compose_resources(
         guard=invocation.context.resource_guard,
         workspace=invocation.context.workspace_root,
@@ -119,6 +129,7 @@ def _read_compose_resources(
     root_resource: Resource,
     requested: Any,
 ) -> tuple[str, str]:
+    """在授权目录中找到并读取 Compose 文件，返回内容和相对路径。"""
     if requested is None:
         entries = guard.list_directory(root_resource)
         available = {
@@ -156,6 +167,7 @@ def _start_compose_service(
     *,
     runner: SandboxRunner,
 ) -> str:
+    """按依赖顺序启动服务，等待健康/一次性依赖完成。"""
     task_id = invocation.context.task_id
     if not task_id:
         raise ToolExecutionError("启动服务缺少 task_id")
@@ -263,6 +275,7 @@ def _start_compose_service(
                     timeout_seconds=wait_seconds,
                 )
     except Exception:
+        # 只回滚本轮新建服务，不误删任务之前已复用的服务。
         for service_name_to_stop in reversed(newly_started):
             runner.stop_compose_service(task_id, service_name_to_stop)
         raise
@@ -288,6 +301,7 @@ def register_compose_tools(
     runner: SandboxRunner | None = None,
     enable_start: bool = False,
 ) -> None:
+    """注册 Compose 检查工具，并在配置允许时注册需审批的启动工具。"""
     registry.register(
         ToolSpec(
             name="inspect_project_compose",

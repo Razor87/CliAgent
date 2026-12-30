@@ -1,3 +1,5 @@
+"""安全管理模块公开接口。"""
+
 from .audit import AuditSink, InMemoryAuditSink, NullAuditSink
 from .manager import SecurityManager
 from .output_guard import OutputGuard

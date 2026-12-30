@@ -1,3 +1,9 @@
+"""SQLite 审批请求持久化和原子一次性消费。
+
+审批记录绑定 execution_id 与 approval_fingerprint；consume 使用带条件的
+单条 UPDATE，确保并发或异常重试时同一个 APPROVED 只能被消费一次。
+"""
+
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -8,11 +14,15 @@ from agent.utils.logger import get_logger
 
 
 class SQLiteApprovalRepository:
+    """审批请求的持久化实现。"""
+
     def __init__(self, database: Database) -> None:
+        """注入数据库并创建审批审计日志器。"""
         self.database = database
         self.logger = get_logger("agent.storage.approval")
 
     def create(self, request: ApprovalRequest) -> ApprovalRequest:
+        """持久化一条 PENDING 审批请求。"""
         with self.database.transaction() as connection:
             connection.execute(
                 """
@@ -54,6 +64,7 @@ class SQLiteApprovalRepository:
     def get_by_execution(
         self, execution_id: str
     ) -> ApprovalRequest | None:
+        """查询绑定指定执行的审批记录。"""
         connection = self.database.connect()
         try:
             row = connection.execute(
@@ -76,6 +87,7 @@ class SQLiteApprovalRepository:
         target: ApprovalStatus,
         approved_by: str | None = None,
     ) -> ApprovalRequest:
+        """按白名单状态机更新审批状态。"""
         allowed = {
             ApprovalStatus.PENDING: {
                 ApprovalStatus.APPROVED,
@@ -130,6 +142,7 @@ class SQLiteApprovalRepository:
                     ),
                 )
             if cursor.rowcount != 1:
+                # 行数不为 1 表示另一事务已改动状态，必须放弃本次更新。
                 raise RuntimeError("并发审批状态更新冲突")
             updated = connection.execute(
                 "SELECT * FROM approval_requests WHERE approval_id = ?",
@@ -153,10 +166,12 @@ class SQLiteApprovalRepository:
         execution_id: str,
         approval_fingerprint: str,
     ) -> ApprovalRequest:
+        """原子消费审批，并校验 execution_id、指纹和过期时间。"""
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
         expired = False
         with self.database.transaction() as connection:
+            # 所有校验放进 UPDATE 的 WHERE，避免检查与消费之间的竞争窗口。
             cursor = connection.execute(
                 """
                 UPDATE approval_requests
@@ -192,6 +207,7 @@ class SQLiteApprovalRepository:
                     and row["expires_at"] is not None
                     and _from_iso(row["expires_at"]) <= now_dt
                 ):
+                    # 已批准但过期的记录在拒绝同一次事务中转为 EXPIRED。
                     connection.execute(
                         """
                         UPDATE approval_requests
@@ -235,6 +251,7 @@ class SQLiteApprovalRepository:
 
 
 def _row_to_request(row) -> ApprovalRequest:
+    """还原完整审批对象；新表若扩展字段可在此集中处理。"""
     return ApprovalRequest(
         approval_id=row["approval_id"],
         execution_id=row["execution_id"],
@@ -248,8 +265,10 @@ def _row_to_request(row) -> ApprovalRequest:
 
 
 def _iso(value: datetime | None) -> str | None:
+    """把可选 datetime 序列化为 ISO 字符串。"""
     return None if value is None else value.isoformat()
 
 
 def _from_iso(value: str | None) -> datetime | None:
+    """解析可空 ISO 时间字符串。"""
     return None if not value else datetime.fromisoformat(value)

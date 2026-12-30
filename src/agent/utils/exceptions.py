@@ -1,58 +1,64 @@
+"""项目级异常层次。
+
+各模块抛出有语义的异常，由 CLI、AgentLoop 或 ToolExecutor 在边界处转换
+成稳定错误码。内部异常不直接代表可继续执行，安全相关失败通常 fail closed。
+"""
+
 class AgentError(Exception):
-    """Base exception for project-level failures."""
+    """项目级异常的公共基类。"""
 
 
 class ConfigurationError(AgentError):
-    """Configuration is missing, malformed, or internally inconsistent."""
+    """配置缺失、格式非法或组合不自洽。"""
 
 
 class UnsupportedCapabilityError(AgentError):
-    """Requested model capability is not supported by configuration or adapter."""
+    """请求能力未被模型配置或 Adapter 支持。"""
 
 
 class ToolValidationError(AgentError):
-    """Tool arguments do not satisfy the declared schema."""
+    """工具参数不满足 ToolSpec Schema。"""
 
 
 class ToolExecutionError(AgentError):
-    """A validated and authorized tool failed during execution."""
+    """已校验并授权的工具在执行阶段失败。"""
 
 
 class TaskTimeoutError(AgentError):
-    """The overall task deadline was exceeded."""
+    """任务总截止时间已耗尽。"""
 
 
 class TaskCancelledError(AgentError):
-    """A local cancellation token stopped the current task."""
+    """本地取消令牌停止了当前任务。"""
 
 
 class StorageError(AgentError):
-    """A durable storage or single-instance invariant failed."""
+    """持久化或单实例运行约束被破坏。"""
 
 
 class SandboxError(AgentError):
-    """Base exception for sandbox lifecycle and execution failures."""
+    """沙箱生命周期和执行失败的基类。"""
 
 
 class SandboxUnavailableError(SandboxError):
-    """Configured sandbox backend or image is unavailable."""
+    """沙箱后端或镜像当前不可用。"""
 
 
 class SandboxPolicyError(SandboxError):
-    """Capability demand exceeds authorization or sandbox constraints."""
+    """工具能力需求超过授权上限或沙箱约束。"""
 
 
 class SkillError(AgentError):
-    """Base exception for Skill discovery, loading and execution."""
+    """Skill 发现、加载或执行失败的基类。"""
 
 
 class SkillValidationError(SkillError):
-    """A Skill package is malformed or violates trust rules."""
+    """Skill 文件格式非法或违反信任规则。"""
 
 
 class SkillConflictError(SkillError):
-    """Two Skill sources define the same Skill ID."""
+    """两个 Skill 来源定义了相同 ID。"""
 
 
 class SkillSelectionError(SkillError):
-    """A requested or selected Skill is unavailable."""
+    """请求或匹配的 Skill 当前不可用。"""

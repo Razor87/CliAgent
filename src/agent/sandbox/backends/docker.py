@@ -1,3 +1,10 @@
+"""Docker CLI 沙箱后端实现。
+
+后端只执行已经由 SandboxPolicyCompiler 编译好的规格：默认使用只读根文件
+系统、非 root 用户、无 Capabilities、独立临时目录和离线网络。所有容器、
+网络和镜像都带 Agent 标签，便于启动恢复和孤儿清理。
+"""
+
 from __future__ import annotations
 
 import os
@@ -21,7 +28,10 @@ from .base import SandboxBackend
 
 
 class DockerBackend(SandboxBackend):
+    """通过本地 Docker CLI 实现 SandboxBackend。"""
+
     def available(self) -> bool:
+        """检查 docker 命令存在且 daemon 可响应。"""
         if shutil.which("docker") is None:
             return False
         try:
@@ -37,6 +47,7 @@ class DockerBackend(SandboxBackend):
         return result.returncode == 0
 
     def image_exists(self, image: str) -> bool:
+        """检查镜像是否已在本地，失败或无权限时返回 False。"""
         try:
             result = subprocess.run(
                 ["docker", "image", "inspect", image],
@@ -50,6 +61,7 @@ class DockerBackend(SandboxBackend):
         return result.returncode == 0
 
     def pull_image(self, image: str) -> None:
+        """拉取已由 ImageManager 校验来源的镜像。"""
         try:
             result = subprocess.run(
                 ["docker", "pull", image],
@@ -66,6 +78,7 @@ class DockerBackend(SandboxBackend):
             )
 
     def create(self, spec: SandboxSpec) -> str:
+        """按受控 docker create 命令创建容器并返回 ID。"""
         command = build_docker_create_command(spec)
         try:
             result = subprocess.run(
@@ -87,6 +100,7 @@ class DockerBackend(SandboxBackend):
         return container_id
 
     def start(self, container_id: str) -> None:
+        """启动已创建的容器。"""
         try:
             result = subprocess.run(
                 ["docker", "start", container_id],
@@ -111,6 +125,7 @@ class DockerBackend(SandboxBackend):
         timeout_seconds: int,
         output_bytes: int,
     ) -> DockerExecutionResult:
+        """在容器内执行 argv 命令，超时或输出超限时终止容器。"""
         return self._run_streaming(
             [
                 "docker",
@@ -133,6 +148,7 @@ class DockerBackend(SandboxBackend):
         timeout_seconds: int,
         output_bytes: int,
     ) -> DockerExecutionResult:
+        """统一进入流式子进程执行器；保留扩展点以兼容不同后端。"""
         return self._run_process(
             command_args,
             kill_container_id=kill_container_id,
@@ -148,6 +164,11 @@ class DockerBackend(SandboxBackend):
         timeout_seconds: int,
         output_bytes: int,
     ) -> DockerExecutionResult:
+        """同时读取 stdout/stderr 并执行超时、输出字节上限。
+
+        使用 selector 避免管道阻塞；输出达到上限或命令超时会 kill 容器，
+        防止后台进程继续运行。被中断时 exit_code 返回 None。
+        """
         started = time.monotonic()
         collector = OutputCollector(output_bytes)
         process = subprocess.Popen(
@@ -172,6 +193,7 @@ class DockerBackend(SandboxBackend):
                 if remaining <= 0:
                     timed_out = True
                     if kill_container_id:
+                        # docker exec 的子进程可能仍留在容器内，必须杀容器。
                         self._kill_container(kill_container_id)
                     break
                 events = selector.select(timeout=min(remaining, 0.2))
@@ -189,6 +211,7 @@ class DockerBackend(SandboxBackend):
                         accepted = collector.add_stderr(data)
                     if not accepted:
                         output_truncated = True
+                        # 超限时不能只停止读取，否则管道写端会阻塞。
                         if kill_container_id:
                             self._kill_container(kill_container_id)
                         break
@@ -228,6 +251,7 @@ class DockerBackend(SandboxBackend):
         timeout_seconds: int,
         output_bytes: int,
     ) -> ImageBuildResult:
+        """以无网络、无拉取方式执行受控 buildx 构建。"""
         command = [
             "docker",
             "buildx",
@@ -278,6 +302,7 @@ class DockerBackend(SandboxBackend):
         )
 
     def image_id(self, image: str) -> str | None:
+        """读取本地镜像 digest；不存在时返回 None。"""
         try:
             result = subprocess.run(
                 [
@@ -301,6 +326,7 @@ class DockerBackend(SandboxBackend):
         return value if value.startswith("sha256:") else None
 
     def remove_image(self, image: str) -> None:
+        """尽力删除临时镜像；清理错误不向主流程传播。"""
         try:
             subprocess.run(
                 ["docker", "image", "rm", "-f", image],
@@ -313,9 +339,11 @@ class DockerBackend(SandboxBackend):
             return
 
     def network_is_internal(self, name: str) -> bool:
+        """只有明确查到 Internal=true 才视为内部网络。"""
         return self._network_internal_state(name) is True
 
     def _network_internal_state(self, name: str) -> bool | None:
+        """返回网络是否 internal；不存在或查询失败返回 None。"""
         try:
             result = subprocess.run(
                 [
@@ -343,6 +371,7 @@ class DockerBackend(SandboxBackend):
         *,
         labels: dict[str, str],
     ) -> None:
+        """确保指定网络存在且为 internal，拒绝复用同名外部网络。"""
         if self.network_is_internal(name):
             return
         existing = self._network_internal_state(name)
@@ -378,6 +407,7 @@ class DockerBackend(SandboxBackend):
         *,
         labels: dict[str, str],
     ) -> None:
+        """确保外部代理网络存在且不是 internal。"""
         existing = self._network_internal_state(name)
         if existing is False:
             return
@@ -416,6 +446,7 @@ class DockerBackend(SandboxBackend):
         label_key: str,
         label_value: str,
     ) -> tuple[str, ...]:
+        """按 Agent 标签列出网络，用于启动时孤儿清理。"""
         try:
             result = subprocess.run(
                 [
@@ -442,6 +473,7 @@ class DockerBackend(SandboxBackend):
         )
 
     def remove_network(self, name: str) -> None:
+        """尽力删除网络；仍有容器连接时 Docker 会拒绝，由下次清理再处理。"""
         try:
             subprocess.run(
                 ["docker", "network", "rm", name],
@@ -461,7 +493,9 @@ class DockerBackend(SandboxBackend):
         alias: str | None = None,
         allow_external: bool = False,
     ) -> None:
+        """把容器连接到符合预期的内部或显式允许的外部网络。"""
         network_state = self._network_internal_state(network_name)
+        # allow_external=False 时必须 internal；只有代理容器允许 external。
         if network_state is None or (
             allow_external and network_state
         ) or (not allow_external and not network_state):
@@ -492,6 +526,7 @@ class DockerBackend(SandboxBackend):
                 )
 
     def create_service(self, spec: ComposeServiceSpec) -> str:
+        """创建受控 Compose 依赖服务，必须先有 internal 网络。"""
         if not self.network_is_internal(spec.network_name):
             raise SandboxPolicyError(
                 "Compose 服务只能使用受控 internal Docker 网络"
@@ -522,6 +557,7 @@ class DockerBackend(SandboxBackend):
         return container_id
 
     def service_health(self, container_id: str) -> str | None:
+        """读取 Docker Health.Status；无健康检查时返回 none。"""
         try:
             result = subprocess.run(
                 [
@@ -550,6 +586,7 @@ class DockerBackend(SandboxBackend):
         self,
         container_id: str,
     ) -> ContainerRuntimeStatus | None:
+        """读取服务是否仍运行以及已完成服务的退出码。"""
         try:
             result = subprocess.run(
                 [
@@ -582,6 +619,7 @@ class DockerBackend(SandboxBackend):
         )
 
     def remove(self, container_id: str) -> None:
+        """强制删除容器；清理是幂等的，错误被忽略。"""
         try:
             subprocess.run(
                 ["docker", "rm", "-f", container_id],
@@ -599,6 +637,7 @@ class DockerBackend(SandboxBackend):
         label_key: str,
         label_value: str,
     ) -> tuple[str, ...]:
+        """按 Agent 标签列出遗留容器。"""
         try:
             result = subprocess.run(
                 [
@@ -624,6 +663,7 @@ class DockerBackend(SandboxBackend):
         )
 
     def _kill_container(self, container_id: str) -> None:
+        """在超时或输出超限时立即终止容器。"""
         try:
             subprocess.run(
                 ["docker", "kill", container_id],
@@ -640,6 +680,11 @@ def build_docker_create_command(
     *,
     run_user: str | None = None,
 ) -> list[str]:
+    """把编译后的 SandboxSpec 转成受控 docker create 参数。
+
+    该函数集中落实默认隔离下限：只读根文件系统、临时 /tmp、非 root、
+    Capabilities drop ALL、no-new-privileges、资源限制和只读挂载。
+    """
     constraints = spec.constraints
     if constraints.network_enabled:
         if not spec.network_name or not spec.proxy_url:
@@ -670,6 +715,7 @@ def build_docker_create_command(
         "--network",
         network_name,
         "--read-only",
+        # /tmp 是唯一显式可写区域，禁止执行文件并限制大小。
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,nodev,size=64m",
         "--cap-drop",
@@ -685,6 +731,7 @@ def build_docker_create_command(
         mount,
     ]
     if constraints.network_enabled:
+        # 容器本身只连 internal 网络，外部访问必须经受控代理 URL。
         proxy = spec.proxy_url
         assert proxy is not None
         proxy_env = {
@@ -700,6 +747,7 @@ def build_docker_create_command(
         for key, value in proxy_env.items():
             command.extend(["--env", f"{key}={value}"])
     for extra_mount in spec.extra_mounts:
+        # 附加挂载只允许只读 Skill 文件，不接受宿主任意可写挂载。
         if not extra_mount.readonly:
             raise SandboxPolicyError("附加挂载必须为只读")
         if not extra_mount.target.startswith("/skills/") or ".." in extra_mount.target:
@@ -734,6 +782,7 @@ def build_docker_create_command(
 def build_docker_service_command(
     spec: ComposeServiceSpec,
 ) -> list[str]:
+    """把 ComposeServiceSpec 转成受限 docker create 参数。"""
     for key, value in spec.environment.items():
         if (
             not key
@@ -777,6 +826,7 @@ def build_docker_service_command(
     for key in sorted(spec.labels):
         command.extend(["--label", f"{key}={spec.labels[key]}"])
     for mount in spec.trusted_mounts:
+        # 仅内置代理脚本允许受控只读挂载。
         if not mount.readonly:
             raise SandboxPolicyError("受控文件挂载必须为只读")
         if (
@@ -828,6 +878,7 @@ def build_docker_service_command(
 
 
 def _default_user() -> str:
+    """优先委托给调用者 UID/GID；root 运行时使用非特权 UID 65532。"""
     if hasattr(os, "getuid") and hasattr(os, "getgid"):
         uid = os.getuid()
         gid = os.getgid()
@@ -837,12 +888,14 @@ def _default_user() -> str:
 
 
 def _docker_duration(seconds: float) -> str:
+    """把秒数格式化为 Docker 支持的秒或毫秒单位。"""
     if seconds >= 1 and float(seconds).is_integer():
         return f"{int(seconds)}s"
     return f"{max(1, round(seconds * 1000))}ms"
 
 
 def _container_workdir(cwd: str) -> str:
+    """把相对 cwd 规范化为 /workspace 下的路径并拒绝父目录跳转。"""
     normalized = cwd.strip("/")
     if not normalized or normalized == ".":
         return "/workspace"

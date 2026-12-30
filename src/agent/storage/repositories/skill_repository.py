@@ -1,3 +1,5 @@
+"""SQLite Skill 脚本调用审计记录。"""
+
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -7,10 +9,14 @@ from agent.storage.interfaces import SkillInvocationRecord
 
 
 class SQLiteSkillInvocationRepository:
+    """保存 Skill 版本、快照哈希和脚本路径等调用上下文。"""
+
     def __init__(self, database: Database) -> None:
+        """注入数据库访问对象。"""
         self.database = database
 
     def record(self, invocation: SkillInvocationRecord) -> int:
+        """追加调用记录并返回自增 invocation_id。"""
         with self.database.transaction() as connection:
             cursor = connection.execute(
                 """
@@ -43,6 +49,7 @@ class SQLiteSkillInvocationRepository:
     def list_by_execution(
         self, execution_id: str
     ) -> tuple[SkillInvocationRecord, ...]:
+        """返回指定执行关联的 Skill 调用记录。"""
         connection = self.database.connect()
         try:
             rows = connection.execute(

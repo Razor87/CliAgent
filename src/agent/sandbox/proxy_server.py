@@ -1,3 +1,10 @@
+"""受控 HTTPS CONNECT 代理。
+
+代理仅允许配置白名单中的域名和 443 端口，并在连接前解析 DNS、拒绝私网/
+回环/链路本地等地址，防止容器借代理访问宿主机或内网。它只转发 CONNECT
+隧道，不解析 TLS 内容，因此不能代替上层工具权限判断。
+"""
+
 from __future__ import annotations
 
 import ipaddress
@@ -20,9 +27,12 @@ _RELAY_IDLE_SECONDS = 60.0
 
 @dataclass(frozen=True, slots=True)
 class ProxyPolicy:
+    """域名白名单和 DNS 公网地址校验策略。"""
+
     allowed_domains: tuple[str, ...]
 
     def authorize(self, host: str, port: int) -> bool:
+        """只允许 443 端口和白名单域名（含子域）。"""
         if port != 443:
             return False
         normalized = host.rstrip(".").casefold()
@@ -40,6 +50,7 @@ class ProxyPolicy:
         )
 
     def resolve_public_addresses(self, host: str) -> tuple[str, ...]:
+        """解析目标且要求所有 DNS 结果均为公网地址。"""
         try:
             infos = socket.getaddrinfo(
                 host,
@@ -64,10 +75,13 @@ class ProxyPolicy:
 
 
 class ProxyDenied(Exception):
+    """DNS 解析失败或目标地址不允许建立代理连接。"""
+
     pass
 
 
 def is_public_address(value: str) -> bool:
+    """判断 IP 是否为可路由公网单播地址，并排除 IPv4-mapped 私网。"""
     try:
         address = ipaddress.ip_address(value)
     except ValueError:
@@ -86,9 +100,12 @@ def is_public_address(value: str) -> bool:
 
 
 class _ProxyHandler(socketserver.BaseRequestHandler):
+    """处理单个 HTTP CONNECT 请求并建立双向 TCP 隧道。"""
+
     server: "_ProxyServer"
 
     def handle(self) -> None:
+        """解析请求行、校验策略、连接上游并原样中继字节流。"""
         client: socket.socket = self.request
         client.settimeout(10)
         try:
@@ -140,6 +157,8 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
 
 
 class _ProxyServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """每连接一个线程的受限 CONNECT 代理服务器。"""
+
     allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 32
@@ -149,11 +168,13 @@ class _ProxyServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         server_address: tuple[str, int],
         policy: ProxyPolicy,
     ) -> None:
+        """保存代理策略并绑定监听地址。"""
         self.policy = policy
         super().__init__(server_address, _ProxyHandler)
 
 
 def _read_header_block(client: socket.socket) -> bytes | None:
+    """逐字节读取到空行，并限制请求头最大长度。"""
     data = bytearray()
     while len(data) < _MAX_HEADER_BYTES:
         chunk = client.recv(1)
@@ -166,6 +187,7 @@ def _read_header_block(client: socket.socket) -> bytes | None:
 
 
 def _parse_authority(value: str) -> tuple[str, int]:
+    """解析 host:port authority，并拒绝路径和用户信息注入。"""
     if "/" in value or "@" in value:
         raise ValueError("非法 authority")
     try:
@@ -182,6 +204,7 @@ def _connect_first(
     addresses: tuple[str, ...],
     port: int,
 ) -> socket.socket | None:
+    """依次尝试已校验的公网地址，返回第一个可用连接。"""
     for address in addresses:
         try:
             return socket.create_connection((address, port), timeout=10)
@@ -191,6 +214,7 @@ def _connect_first(
 
 
 def _relay(left: socket.socket, right: socket.socket) -> None:
+    """双向非阻塞式中继数据，并在空闲超时后主动关闭。"""
     selector = selectors.DefaultSelector()
     selector.register(left, selectors.EVENT_READ, right)
     selector.register(right, selectors.EVENT_READ, left)
@@ -215,6 +239,7 @@ def _relay(left: socket.socket, right: socket.socket) -> None:
 
 
 def _send_error(client: socket.socket, status: int, message: str) -> None:
+    """发送最小 HTTP 错误响应并忽略客户端已断开的错误。"""
     body = f"{status} {message}\n".encode("utf-8")
     response = (
         f"HTTP/1.1 {status} {message}\r\n"
@@ -229,6 +254,7 @@ def _send_error(client: socket.socket, status: int, message: str) -> None:
 
 
 def main() -> None:
+    """从环境变量读取白名单和监听端口，启动代理容器进程。"""
     domains = tuple(
         domain.strip().casefold()
         for domain in os.environ.get(

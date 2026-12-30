@@ -1,3 +1,5 @@
+"""项目 Dockerfile 的受控镜像构建工具。"""
+
 from __future__ import annotations
 
 import json
@@ -22,9 +24,11 @@ def register_build_tools(
     builder: ProjectImageBuilder,
     default_dockerfile: str = "Dockerfile",
 ) -> None:
+    """注册高风险项目镜像构建工具。"""
     def resolve_workspace(
         arguments: Mapping[str, Any], context: ToolContext
     ) -> ResourceSet:
+        """构建操作绑定当前授权工作区。"""
         resource = context.resource_guard.normalize_relative(
             ".",
             workspace_root=context.workspace_root,
@@ -32,6 +36,7 @@ def register_build_tools(
         return ResourceSet((resource,))
 
     def build_image(invocation: ToolInvocation) -> str:
+        """在过滤后的构建上下文中执行受限 buildx 构建。"""
         dockerfile = invocation.arguments.get(
             "dockerfile", default_dockerfile
         )
@@ -55,6 +60,7 @@ def register_build_tools(
         except SandboxError as exc:
             raise ToolExecutionError(str(exc)) from exc
         output = built.output.strip()
+        # 构建日志可能很长，只保留尾部便于排障。
         if len(output) > 2000:
             output = output[-2000:]
         return json.dumps(

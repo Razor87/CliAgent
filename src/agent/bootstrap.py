@@ -1,3 +1,11 @@
+"""应用组合根：从配置构建并连接所有运行时模块。
+
+本模块是唯一负责装配依赖的地方：配置加载、SQLite 仓储、安全策略、
+工具注册、沙箱 Runner、启动恢复和单实例生命周期都在这里完成。
+上层 CLI 只从 ApplicationContainer 获取 Agent，不自行创建安全或存储
+对象，从而保证所有执行路径经过同一安全边界。
+"""
+
 from __future__ import annotations
 
 import os
@@ -74,6 +82,8 @@ from agent.utils.logger import configure_logging, get_logger
 
 @dataclass(frozen=True, slots=True)
 class ApplicationContainer:
+    """应用完整生命周期的依赖集合。"""
+
     config: AppConfig
     model_factory: ModelFactory
     token_counter: TokenCounter
@@ -94,6 +104,7 @@ class ApplicationContainer:
     instance_lock: InstanceLock
 
     def create_model(self, model_id: str | None = None) -> ModelAdapter:
+        """按配置 ID 创建模型适配器；省略时使用默认模型。"""
         return self.model_factory.create(
             model_id or self.config.settings.default_model
         )
@@ -104,6 +115,7 @@ class ApplicationContainer:
         conversation_id: str | None = None,
         task_id: str | None = None,
     ) -> ToolContext:
+        """为一次 Agent 运行创建工具上下文，工作区根由 ResourceGuard 提供。"""
         return ToolContext(
             workspace_root=self.resource_guard.allowed_roots[0],
             resource_guard=self.resource_guard,
@@ -119,6 +131,7 @@ class ApplicationContainer:
         requested_skills: tuple[str, ...] = (),
         on_delta: DeltaCallback | None = None,
     ) -> Agent:
+        """组装一次运行的 Agent，并绑定会话持久化、预算和重试策略。"""
         return Agent(
             adapter=self.create_model(model_id),
             tool_executor=self.tool_executor,
@@ -142,6 +155,7 @@ class ApplicationContainer:
         )
 
     def close(self) -> None:
+        """释放托管代理和实例锁；应在任一 CLI 分支结束时调用。"""
         if self.sandbox_runner is not None:
             self.sandbox_runner.stop_managed_proxy()
         self.instance_lock.release()
@@ -156,6 +170,12 @@ def build_application(
     approval_manager: ApprovalManager | None = None,
     log_level_override: str | None = None,
 ) -> ApplicationContainer:
+    """加载配置、初始化存储和工具，并执行启动恢复。
+
+    构建顺序体现安全不变量：先完成配置校验，再初始化存储；只有在沙箱
+    可用时才允许注册命令执行工具；执行恢复会修正上次崩溃留下的
+    EXECUTING 记录；最后再返回可运行的 Agent 容器。
+    """
     env_map = os.environ if env is None else env
     config = load_app_config(config_dir)
     effective_log_level = (
@@ -196,6 +216,7 @@ def build_application(
     token_counter = TokenCounter(config.models)
     context_manager = ContextManager(token_counter)
     project_root = Path(config_dir).resolve().parent
+    # data_dir 必须解析成绝对路径，锁文件和 SQLite 路径都依赖同一目录。
     if data_dir is None:
         configured = env_map.get("AGENT_DATA_DIR", config.settings.data_dir)
         data_dir = Path(configured).expanduser()
@@ -203,6 +224,7 @@ def build_application(
             data_dir = project_root / data_dir
     data_dir = Path(data_dir).resolve()
     instance_lock = InstanceLock(data_dir / "agent.lock")
+    # 用数据目录摘要生成稳定的本机实例 ID，写入执行租约和日志用于恢复。
     instance_id = hashlib.sha256(
         str(data_dir).encode("utf-8")
     ).hexdigest()[:16]
@@ -235,6 +257,7 @@ def build_application(
         skill_count=len(skill_manager.registry.all()),
     )
     security_settings = config.security
+    # 配置层与运行时层双重校验：没有沙箱时绝不注册宿主机命令回退。
     if security_settings.allow_command and not config.sandbox.enabled:
         raise ConfigurationError(
             "security 允许命令执行时必须显式启用 sandbox"
@@ -277,6 +300,7 @@ def build_application(
     sandbox_runner: SandboxRunner | None = None
     project_builder: ProjectImageBuilder | None = None
     if config.sandbox.enabled:
+        # 沙箱开启时构造运行组件；对象就绪后会在注册工具前恢复事务并清理孤儿资源。
         sandbox_settings = SandboxRuntimeSettings(
             backend=config.sandbox.backend,
             image=config.sandbox.image,
@@ -377,6 +401,7 @@ def build_application(
         audit_sink=audit_sink,
         policy_version=policy_version,
     ).recover()
+    # 启动恢复只把无法确认的执行标为 UNKNOWN，不会自动重试有副作用的动作。
     if (
         recovery_report.executions_marked_unknown
         or recovery_report.tool_results_synthesized
@@ -408,6 +433,7 @@ def build_application(
     else:
         register_compose_tools(registry)
     if security_settings.allow_command:
+        # 默认命令工具使用隔离副本；只有显式配置才额外注册可写/联网变体。
         if sandbox_runner is None:
             raise ConfigurationError("命令执行策略缺少 Sandbox Runner")
         register_command_tools(registry)
@@ -449,6 +475,7 @@ def build_application(
     resolved_approval_manager = (
         approval_manager or RejectAllApprovalManager()
     )
+    # 未注入交互审批器时默认拒绝所有待审批动作，保证 fail closed。
     logger.debug(
         "tools_registered",
         count=len(registry.definitions()),
@@ -495,6 +522,7 @@ def build_application(
 
 
 def _policy_version(config_dir: Path) -> str:
+    """计算安全与沙箱配置的内容哈希，用于绑定审批和审计策略版本。"""
     digest = hashlib.sha256()
     for name in ("security.yaml", "sandbox.yaml"):
         path = Path(config_dir) / name
@@ -505,6 +533,7 @@ def _policy_version(config_dir: Path) -> str:
 
 
 def _model_retry_policy(settings: SettingsConfig) -> ModelRetryPolicy:
+    """把配置值转换为模型调用重试策略。"""
     retry = settings.model_retry
     return ModelRetryPolicy(
         max_attempts=retry.max_attempts,

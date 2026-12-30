@@ -1,3 +1,5 @@
+"""配置加载模块公开接口。"""
+
 from .config_loader import (
     AppConfig,
     DEFAULT_CONFIG_DIR,

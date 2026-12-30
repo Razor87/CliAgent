@@ -1,3 +1,10 @@
+"""单数据目录的进程级实例锁。
+
+数据库恢复、索引导出和沙箱清理都假定同一 data_dir 只有一个 Agent
+实例在运行。本模块同时使用进程内集合与 flock，阻止同进程重复创建和
+跨进程并发占用。
+"""
+
 from __future__ import annotations
 
 import threading
@@ -14,12 +21,13 @@ except ImportError:  # pragma: no cover - POSIX is the supported runtime.
 
 
 class InstanceLock:
-    """Prevent two processes from recovering the same data directory."""
+    """阻止两个 Agent 实例同时使用同一个数据目录。"""
 
     _registry_lock = threading.Lock()
     _held_paths: set[str] = set()
 
     def __init__(self, path: Path) -> None:
+        """尝试非阻塞获取排他锁；失败时立即抛出 StorageError。"""
         self.path = Path(path).resolve()
         self._handle: IO[str] | None = None
         self._key = str(self.path)
@@ -52,6 +60,7 @@ class InstanceLock:
             raise
 
     def release(self) -> None:
+        """释放文件和进程内标记；重复调用是安全的。"""
         handle = self._handle
         if handle is None:
             return
@@ -65,10 +74,13 @@ class InstanceLock:
                 self._held_paths.discard(self._key)
 
     def __enter__(self) -> InstanceLock:
+        """支持 with 生命周期管理。"""
         return self
 
     def __exit__(self, *_: object) -> None:
+        """退出上下文时释放锁。"""
         self.release()
 
     def __del__(self) -> None:
+        """对象销毁时尽最大努力释放锁。"""
         self.release()
