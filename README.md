@@ -16,7 +16,7 @@
 - Compose 受限计划、依赖启动、健康检查和有界重启；
 - 受控代理容器生命周期及内置 HTTPS CONNECT 代理；
 - CLI 单次请求、多轮 REPL 和结构化调试日志。
-- 共享 AgentRuntime，当前提供 CLI 前端并预留 TUI/GUI 接入边界。
+- 共享 AgentRuntime、Python CLI 和本地 stdio JSON-RPC Gateway，预留 Node TUI / Tauri/Electron GUI 接入。
 
 ## 环境准备
 
@@ -90,6 +90,16 @@ uv run razor-agent --skill code_review "审查当前项目"
 ```
 
 内置 Skill 位于 `skills/`，用户 Skill 位于 `<AGENT_DATA_DIR>/skills/`。
+
+## 本地 Gateway
+
+Node.js TUI 和 Tauri/Electron GUI 通过本地 JSON-RPC sidecar 接入共享运行时：
+
+```bash
+uv run razor-agent-gateway --stdio
+```
+
+Gateway 默认通过 stdin/stdout 通信，不监听网络端口；协议和事件见 [运行时与 Gateway 设计](doc/design/runtime-and-gateway.md)。
 
 ## 安全默认值
 

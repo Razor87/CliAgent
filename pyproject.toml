@@ -19,9 +19,10 @@ dependencies = [
 ]
 
 [project.scripts]
-razor-agent = "agent.frontends.cli:main"
+razor-agent = "agent.entrypoints.cli:main"
+razor-agent-gateway = "agent.gateway.stdio:main"
 # 保留旧命令作为兼容别名
-agent = "agent.frontends.cli:main"
+agent = "agent.entrypoints.cli:main"
 
 [dependency-groups]
 dev = [

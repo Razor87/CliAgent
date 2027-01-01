@@ -9,7 +9,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档状态 | Frozen Baseline |
-| 基线版本 | `v1.2.16` |
+| 基线版本 | `v1.2.17` |
 | 最后修订 | `2027-01-01` |
 | 适用范围 | 模块划分、目录结构、依赖方向、安全边界、阶段门禁和演进规则 |
 
@@ -36,6 +36,7 @@
 | `v1.2.14` | `2026-12-29` | 补充任务总截止时间向模型、重试、工具和沙箱的执行链传播 |
 | `v1.2.15` | `2026-12-29` | 冻结 `v0.1.0` 功能基线与当前架构边界 |
 | `v1.2.16` | `2027-01-01` | 分离共享 AgentRuntime、CLI 前端和兼容入口，预留 TUI/GUI 接入边界 |
+| `v1.2.17` | `2027-01-01` | 增加本地 JSON-RPC Gateway，明确 CLI 直连与 Node/Tauri/Electron 间接接入 |
 
 ## 1. 范围与架构目标
 
@@ -69,7 +70,8 @@
 
 | 模块 | 核心职责 | 详细设计 |
 | --- | --- | --- |
-| `runtime` / `frontends` / `bootstrap` | 共享运行时、前端适配、组合根 | [runtime-and-frontends.md](doc/design/runtime-and-frontends.md) |
+| `runtime` / `entrypoints` / `gateway` | 共享运行时、Python CLI 入口、本地 JSON-RPC Gateway | [runtime-and-gateway.md](doc/design/runtime-and-gateway.md) |
+| `bootstrap` | 组合根、生命周期和资源装配 | [configuration-and-resources.md](doc/design/configuration-and-resources.md) |
 | `core` | Agent 调度、模型/工具循环和消息管理 | 本文档 |
 | `domain` | 跨模块共享的请求、响应、消息、执行和配置类型 | 由相关专题共同定义 |
 | `adapters` / `factory` | 供应商协议、终止原因、推理字段、模型创建 | [model-protocol-adaptation.md](doc/design/model-protocol-adaptation.md) |
@@ -142,6 +144,10 @@ personal-agent/
 │       ├── security-and-sandbox.md
 │       └── storage-and-reliability.md
 │
+├── ui-tui/                      # 后续：Node.js/TypeScript TUI
+│
+├── ui-gui/                      # 后续：Tauri 或 Electron 桌面 GUI
+│
 ├── src/
 │   └── agent/
 │       ├── __init__.py
@@ -149,9 +155,16 @@ personal-agent/
 │       ├── runtime.py          # 与前端无关的共享运行时
 │       ├── bootstrap.py
 │       │
-│       ├── frontends/
+│       ├── entrypoints/
 │       │   ├── __init__.py
-│       │   └── cli.py
+│       │   └── cli.py           # Python CLI，直接调用 AgentRuntime
+│       │
+│       ├── gateway/
+│       │   ├── __init__.py
+│       │   ├── protocol.py      # JSON-RPC 2.0 消息与序列化
+│       │   ├── server.py        # 方法分发和运行时桥接
+│       │   ├── approvals.py     # 前端审批事件桥接
+│       │   └── stdio.py         # sidecar stdio 入口
 │       │
 │       ├── core/
 │       │   ├── __init__.py
@@ -285,6 +298,7 @@ personal-agent/
     ├── test_context.py
     ├── test_docker_integration.py
     ├── test_instance_lock.py
+    ├── test_gateway.py
     ├── test_main.py
     ├── test_runtime.py
     ├── test_model_factory.py
@@ -305,7 +319,7 @@ personal-agent/
 ### 4.1 主要依赖
 
 ```text
-frontends/cli.py（后续可增加 tui.py、gui.py）
+entrypoints/cli.py（Python CLI）
   └── runtime.py
         └── bootstrap.py（组合根）
               ├── config_loader
@@ -316,6 +330,14 @@ frontends/cli.py（后续可增加 tui.py、gui.py）
               ├── sandbox_runner
               ├── context_manager
               └── Agent -> core modules
+
+ui-tui/（Node.js，后续）
+  └── stdio JSON-RPC -> gateway/stdio.py
+                            └── runtime.py
+
+ui-gui/（Tauri/Electron，后续）
+  └── sidecar stdio JSON-RPC -> gateway/stdio.py
+                                     └── runtime.py
 
 Agent Loop
   ├── ModelAdapter
@@ -362,17 +384,22 @@ SandboxRunner
 - Repository 不依赖 Core，只处理领域对象和持久化映射。
 - 业务模块不自行读取 YAML、创建全局单例或绕过 `bootstrap.py`。
 - CLI/TUI/GUI 不直接创建 `AgentLoop` 或调用 `ToolExecutor`，统一经 `AgentRuntime.run_turn`。
-- `runtime.py` 不导入任何 frontend、终端输出或进程退出相关模块。
+- `runtime.py` 不导入 CLI、Gateway 传输或任何界面/进程退出相关模块。
+- `gateway/` 不实现第二套 AgentLoop、工具调度或安全决策，只做协议转换和事件桥接。
+- 外部 Node/Tauri/Electron 前端不直接读取 SQLite 或导入 Python 内部模块。
 
 ## 5. 关键架构边界
 
 ### 5.1 前端、共享运行时与 Agent Core
 
-- `frontends/` 只负责输入、输出、界面状态和前端专属审批交互；当前只实现 CLI。
+- Python CLI 直接调用 `AgentRuntime`；它只负责终端输入输出、参数解析和终端审批。
+- Node.js TUI、Tauri/Electron GUI 属于跨语言外部客户端，只通过本地 `gateway/` 间接访问 `AgentRuntime`。
+- Gateway 默认是本机 stdio sidecar，不是必须部署的 Web 后端，也不默认监听网络端口。
+- Gateway 通过 JSON-RPC 2.0 处理方法请求、流式事件、取消和审批回复；不复制 Agent Core、Tool Executor 或 Security 逻辑。
 - `AgentRuntime` 统一负责应用生命周期、会话 ID、模型选择、流式回调和取消令牌。
-- TUI/GUI 后续通过注入自己的 `ApprovalManager` 接入，不修改 Agent Core 或 Tool Executor。
+- TUI/GUI 后续通过 Gateway 注入自己的 `ApprovalManager` 或审批桥接，不修改 Agent Core。
 - `main.py` 仅保留旧导入路径和 `python -m agent.main` 的兼容性，不承载新逻辑。
-- 详细规则见 [runtime-and-frontends.md](doc/design/runtime-and-frontends.md)。
+- 详细规则见 [runtime-and-gateway.md](doc/design/runtime-and-gateway.md)。
 
 ### 5.2 Agent Core 与模型协议
 
@@ -434,7 +461,8 @@ SandboxRunner
 8. Skill 内容绑定 manifest 并从不可变快照执行；Secret 不进入沙箱，环境变量只使用显式白名单。
 9. 原始输出、持久化日志和模型输出严格分层；Output Collector、Output Guard、Context Manager 不互相替代。
 10. 超时按任务剩余截止时间传递；无法确定安全结果时失败关闭。
-11. CLI/TUI/GUI 只能通过共享 `AgentRuntime` 驱动 Agent；前端不得复制循环、绕过安全层或直接调用执行器。
+11. Python CLI 直连共享 `AgentRuntime`；Node/TUI/GUI 只能经本地 Gateway 调用同一运行时，任何前端都不得复制循环、绕过安全层或直接调用执行器。
+12. Gateway 默认只提供本地 stdio 传输；若未来增加 Socket/WebSocket/HTTP，必须作为显式传输层并配套认证与网络边界，不能改变 AgentRuntime 的安全语义。
 
 ## 7. 测试策略
 

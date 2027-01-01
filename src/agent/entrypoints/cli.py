@@ -1,4 +1,4 @@
-"""Razor Agent 的命令行前端与交互式 REPL。
+"""Razor Agent 的 Python CLI 入口与交互式 REPL。
 
 本模块只负责 CLI 层的事情：解析参数、选择单次请求或多轮会话、把 Agent
 产生的流式片段写到终端，并把最终结果映射为进程退出码。
