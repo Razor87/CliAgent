@@ -16,6 +16,7 @@
 - Compose 受限计划、依赖启动、健康检查和有界重启；
 - 受控代理容器生命周期及内置 HTTPS CONNECT 代理；
 - CLI 单次请求、多轮 REPL 和结构化调试日志。
+- 共享 AgentRuntime，当前提供 CLI 前端并预留 TUI/GUI 接入边界。
 
 ## 环境准备
 

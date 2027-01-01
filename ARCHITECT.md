@@ -9,8 +9,8 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档状态 | Frozen Baseline |
-| 基线版本 | `v1.2.15` |
-| 最后修订 | `2026-12-29` |
+| 基线版本 | `v1.2.16` |
+| 最后修订 | `2027-01-01` |
 | 适用范围 | 模块划分、目录结构、依赖方向、安全边界、阶段门禁和演进规则 |
 
 变更记录：
@@ -35,6 +35,7 @@
 | `v1.2.13` | `2026-12-29` | 补充单实例锁、执行租约元数据、启动恢复和 Tool 配对修复 |
 | `v1.2.14` | `2026-12-29` | 补充任务总截止时间向模型、重试、工具和沙箱的执行链传播 |
 | `v1.2.15` | `2026-12-29` | 冻结 `v0.1.0` 功能基线与当前架构边界 |
+| `v1.2.16` | `2027-01-01` | 分离共享 AgentRuntime、CLI 前端和兼容入口，预留 TUI/GUI 接入边界 |
 
 ## 1. 范围与架构目标
 
@@ -68,7 +69,8 @@
 
 | 模块 | 核心职责 | 详细设计 |
 | --- | --- | --- |
-| `main` / `bootstrap` / `core` | 程序入口、组合根、Agent 调度、消息循环 | 本文档 |
+| `runtime` / `frontends` / `bootstrap` | 共享运行时、前端适配、组合根 | [runtime-and-frontends.md](doc/design/runtime-and-frontends.md) |
+| `core` | Agent 调度、模型/工具循环和消息管理 | 本文档 |
 | `domain` | 跨模块共享的请求、响应、消息、执行和配置类型 | 由相关专题共同定义 |
 | `adapters` / `factory` | 供应商协议、终止原因、推理字段、模型创建 | [model-protocol-adaptation.md](doc/design/model-protocol-adaptation.md) |
 | `context` | 上下文选择、Token 预算、压缩和摘要 | [context-management.md](doc/design/context-management.md) |
@@ -143,8 +145,13 @@ personal-agent/
 ├── src/
 │   └── agent/
 │       ├── __init__.py
-│       ├── main.py
+│       ├── main.py             # 旧入口兼容转发
+│       ├── runtime.py          # 与前端无关的共享运行时
 │       ├── bootstrap.py
+│       │
+│       ├── frontends/
+│       │   ├── __init__.py
+│       │   └── cli.py
 │       │
 │       ├── core/
 │       │   ├── __init__.py
@@ -279,6 +286,7 @@ personal-agent/
     ├── test_docker_integration.py
     ├── test_instance_lock.py
     ├── test_main.py
+    ├── test_runtime.py
     ├── test_model_factory.py
     ├── test_model_retry.py
     ├── test_openai_sdk_streaming.py
@@ -297,16 +305,17 @@ personal-agent/
 ### 4.1 主要依赖
 
 ```text
-main.py
-  └── bootstrap.py（组合根）
-        ├── config_loader
-        ├── model_factory -> adapters
-        ├── repositories -> storage
-        ├── tool_registry -> tools
-        ├── security_manager
-        ├── sandbox_runner
-        ├── context_manager
-        └── Agent -> core modules
+frontends/cli.py（后续可增加 tui.py、gui.py）
+  └── runtime.py
+        └── bootstrap.py（组合根）
+              ├── config_loader
+              ├── model_factory -> adapters
+              ├── repositories -> storage
+              ├── tool_registry -> tools
+              ├── security_manager
+              ├── sandbox_runner
+              ├── context_manager
+              └── Agent -> core modules
 
 Agent Loop
   ├── ModelAdapter
@@ -352,10 +361,20 @@ SandboxRunner
 - Context Manager 不修改数据库历史。
 - Repository 不依赖 Core，只处理领域对象和持久化映射。
 - 业务模块不自行读取 YAML、创建全局单例或绕过 `bootstrap.py`。
+- CLI/TUI/GUI 不直接创建 `AgentLoop` 或调用 `ToolExecutor`，统一经 `AgentRuntime.run_turn`。
+- `runtime.py` 不导入任何 frontend、终端输出或进程退出相关模块。
 
 ## 5. 关键架构边界
 
-### 5.1 Agent Core 与模型协议
+### 5.1 前端、共享运行时与 Agent Core
+
+- `frontends/` 只负责输入、输出、界面状态和前端专属审批交互；当前只实现 CLI。
+- `AgentRuntime` 统一负责应用生命周期、会话 ID、模型选择、流式回调和取消令牌。
+- TUI/GUI 后续通过注入自己的 `ApprovalManager` 接入，不修改 Agent Core 或 Tool Executor。
+- `main.py` 仅保留旧导入路径和 `python -m agent.main` 的兼容性，不承载新逻辑。
+- 详细规则见 [runtime-and-frontends.md](doc/design/runtime-and-frontends.md)。
+
+### 5.2 Agent Core 与模型协议
 
 - Adapter 归一化终止原因、调用错误和输出完整性，保留原始供应商值。
 - 本地用户取消、服务端中断、输出截断、上下文超窗、安全拦截和资源不足必须区分。
@@ -363,7 +382,7 @@ SandboxRunner
 - 只有完整成功的 Tool Call 才能进入 Tool Executor。
 - 详细规则见 [model-protocol-adaptation.md](doc/design/model-protocol-adaptation.md)。
 
-### 5.2 Security、Tool Executor 与 Sandbox
+### 5.3 Security、Tool Executor 与 Sandbox
 
 - Security 生成默认拒绝的 `AuthorizationCeiling`，不执行工具。
 - ToolSpec 声明 `CapabilityDemand`。
@@ -373,7 +392,7 @@ SandboxRunner
 - 本地文件工具由 Resource Guard 逐次检查；容器命令的真实边界是工作区模式、挂载和沙箱隔离。
 - 详细规则见 [security-and-sandbox.md](doc/design/security-and-sandbox.md) 和 [tools-and-execution.md](doc/design/tools-and-execution.md)。
 
-### 5.3 消息、上下文与存储
+### 5.4 消息、上下文与存储
 
 - Storage 保存完整历史和外部副作用记录。
 - MessageManager 管理当前内存会话和顺序。
@@ -381,7 +400,7 @@ SandboxRunner
 - Context 只做 Token 预算和历史选择，不替代执行期字节限制或安全脱敏。
 - 详细规则见 [context-management.md](doc/design/context-management.md) 和 [storage-and-reliability.md](doc/design/storage-and-reliability.md)。
 
-### 5.4 数据库与外部副作用
+### 5.5 数据库与外部副作用
 
 - 数据库事务不能原子回滚 Docker、文件写入或外部命令。
 - 每次执行使用持久化状态机、稳定 `execution_id`、后端关联标签和租约恢复。
@@ -389,14 +408,14 @@ SandboxRunner
 - 审批与 Execution 一对一；消费、预留和执行前审计保持一致。
 - 详细规则见 [storage-and-reliability.md](doc/design/storage-and-reliability.md)。
 
-### 5.5 Skill 与 Tool
+### 5.6 Skill 与 Tool
 
 - Skill 提供方法、流程和资源；
 - Tool 提供可执行操作；
 - Skill 脚本必须从校验后的不可变快照通过受控 Tool 执行；
 - 详细规则见 [skills.md](doc/design/skills.md)。
 
-### 5.6 配置与包内资源
+### 5.7 配置与包内资源
 
 - `domain/model_config.py` 定义配置值对象；`config_loader.py` 读取和校验配置。
 - 运行数据、配置数据和包内资源必须分离。
@@ -415,6 +434,7 @@ SandboxRunner
 8. Skill 内容绑定 manifest 并从不可变快照执行；Secret 不进入沙箱，环境变量只使用显式白名单。
 9. 原始输出、持久化日志和模型输出严格分层；Output Collector、Output Guard、Context Manager 不互相替代。
 10. 超时按任务剩余截止时间传递；无法确定安全结果时失败关闭。
+11. CLI/TUI/GUI 只能通过共享 `AgentRuntime` 驱动 Agent；前端不得复制循环、绕过安全层或直接调用执行器。
 
 ## 7. 测试策略
 

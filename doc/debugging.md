@@ -76,7 +76,7 @@ jq -c 'select(.event | startswith("沙箱"))' debug.jsonl
 单步调试：
 
 ```bash
-uv run python -m pdb -m agent.main --chat
+uv run python -m pdb -m agent.frontends.cli --chat
 ```
 
 推荐排查顺序：

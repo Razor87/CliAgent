@@ -1,7 +1,7 @@
 # Agent 详细设计文档索引
 
-> 状态：详细设计索引 `v1.0.1`  
-> 日期：`2026-12-29`  
+> 状态：详细设计索引 `v1.1.0`
+> 日期：`2027-01-01`
 > 上级基线：[ARCHITECT.md](../../ARCHITECT.md)
 
 ## 文档层级
@@ -17,6 +17,7 @@
 | 模块或主题 | 详细设计 |
 | --- | --- |
 | 配置、运行目录与包内资源 | [configuration-and-resources.md](configuration-and-resources.md) |
+| 共享运行时与 CLI/TUI/GUI 前端边界 | [runtime-and-frontends.md](runtime-and-frontends.md) |
 | 模型协议、终止原因、推理历史 | [model-protocol-adaptation.md](model-protocol-adaptation.md) |
 | 上下文、Token 预算与裁剪 | [context-management.md](context-management.md) |
 | 工具契约、执行流程与超时 | [tools-and-execution.md](tools-and-execution.md) |

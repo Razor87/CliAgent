@@ -2,8 +2,9 @@
 
 本模块是唯一负责装配依赖的地方：配置加载、SQLite 仓储、安全策略、
 工具注册、沙箱 Runner、启动恢复和单实例生命周期都在这里完成。
-上层 CLI 只从 ApplicationContainer 获取 Agent，不自行创建安全或存储
-对象，从而保证所有执行路径经过同一安全边界。
+上层 AgentRuntime 只从 ApplicationContainer 获取 Agent，不自行创建安全
+或存储对象；CLI/TUI/GUI 再共享同一个运行时，从而保证所有执行路径经过
+同一安全边界。
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from agent.context.token_counter import TokenCounter
 from agent.context.context_manager import ContextManager
 from agent.core.agent import Agent
 from agent.core.model_retry import ModelRetryPolicy
+from agent.domain.execution import TaskBudget
 from agent.factory.model_factory import ModelFactory
 from agent.security.audit import AuditSink
 from agent.security.approval import (
@@ -114,6 +116,7 @@ class ApplicationContainer:
         *,
         conversation_id: str | None = None,
         task_id: str | None = None,
+        task_budget: TaskBudget | None = None,
     ) -> ToolContext:
         """为一次 Agent 运行创建工具上下文，工作区根由 ResourceGuard 提供。"""
         return ToolContext(
@@ -121,6 +124,7 @@ class ApplicationContainer:
             resource_guard=self.resource_guard,
             conversation_id=conversation_id,
             task_id=task_id,
+            task_budget=task_budget,
         )
 
     def create_agent(
@@ -130,13 +134,15 @@ class ApplicationContainer:
         conversation_id: str | None = None,
         requested_skills: tuple[str, ...] = (),
         on_delta: DeltaCallback | None = None,
+        task_budget: TaskBudget | None = None,
     ) -> Agent:
         """组装一次运行的 Agent，并绑定会话持久化、预算和重试策略。"""
         return Agent(
             adapter=self.create_model(model_id),
             tool_executor=self.tool_executor,
             tool_context=self.create_tool_context(
-                conversation_id=conversation_id
+                conversation_id=conversation_id,
+                task_budget=task_budget,
             ),
             token_counter=self.token_counter,
             context_manager=self.context_manager,
@@ -155,7 +161,7 @@ class ApplicationContainer:
         )
 
     def close(self) -> None:
-        """释放托管代理和实例锁；应在任一 CLI 分支结束时调用。"""
+        """释放托管代理和实例锁；应由运行时在任一前端退出时调用。"""
         if self.sandbox_runner is not None:
             self.sandbox_runner.stop_managed_proxy()
         self.instance_lock.release()
