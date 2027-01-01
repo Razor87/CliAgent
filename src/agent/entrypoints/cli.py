@@ -5,7 +5,8 @@
 
 模型、安全、沙箱和会话历史全部由 `AgentRuntime` 提供。本模块不直接操作
 Agent Core；TUI 和 GUI 后续也通过同一个运行时接入，只替换输入输出与审批
-展示方式。为避免测试污染真实终端，输出函数支持注入。
+展示方式。CLI 启动时显式设置进程标题和当前线程名为 `razor-agent`。为避免
+测试污染真实终端，输出函数支持注入。
 """
 
 from __future__ import annotations
@@ -23,7 +24,11 @@ from agent.runtime import AgentRuntime
 from agent.security.approval import ConsoleApprovalManager
 from agent.utils.exceptions import AgentError
 from agent.utils.logger import get_logger
-from agent.utils.process import PROCESS_NAME, set_process_identity
+from agent.utils.process import (
+    PROCESS_NAME,
+    set_process_title,
+    set_thread_name,
+)
 
 OutputWriter = Callable[[str], None]
 
@@ -32,6 +37,16 @@ def _stdout_write(text: str) -> None:
     """把文本立即写入标准输出，确保流式片段不会被缓冲到进程结束。"""
     sys.stdout.write(text)
     sys.stdout.flush()
+
+
+def _set_cli_process_identity() -> None:
+    """设置当前 CLI 进程标题和主线程名称。
+
+    进程标题影响 `ps/top/htop`；线程名称影响调试器、性能分析器和当前
+    Python 线程。两者都是尽力而为，即使平台不支持也不会阻止 CLI 启动。
+    """
+    set_process_title(PROCESS_NAME)
+    set_thread_name(PROCESS_NAME)
 
 
 class _OutputPrinter:
@@ -340,8 +355,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     返回值约定：0 表示完成或正常退出，1 表示启动/请求失败，2 表示请求
     被模型 API 或本地安全边界以非正常终止原因结束。
     """
-    # 进程名称只影响 ps/top/htop 和调试器显示，必须在任何输出前尽力设置。
-    set_process_identity(PROCESS_NAME)
+    # 必须在任何终端输出前设置进程标题和当前线程名，便于 ps/top/htop 识别。
+    _set_cli_process_identity()
     args = _build_parser().parse_args(argv)
 
     try:
