@@ -1,9 +1,11 @@
 # <type>(<scope>): <subject>
 #
 # type: feat | fix | refactor | perf | docs | style | test | chore | build | ci | revert
-# scope: agent | model | tools | permission | workspace | session | events | storage | commands | ui | deps | config
+# scope: runtime | bootstrap | entrypoints | gateway | core | domain | adapters
+#        context | skills | tools | security | sandbox | storage | config
+#        utils | tui | gui | deps | ci | docs
 # subject: 祈使句，不超过 50 字符，结尾不加句号
 #
 # 示例：
-# feat(workspace): 添加工作区创建与打开功能
-# fix(tools): 修复 read_file 路径越界检查遗漏
+# feat(gateway): 添加本地 JSON-RPC Gateway
+# fix(security): 修复审批指纹绑定错误

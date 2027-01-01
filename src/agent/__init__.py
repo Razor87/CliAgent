@@ -1,1 +1,1 @@
-"""Personal Agent 包入口。"""
+"""Razor Agent 包入口。"""

@@ -26,7 +26,7 @@
 | `style` | 格式 | 不影响逻辑的代码格式调整 |
 | `test` | 测试 | 新增或修改测试 |
 | `chore` | 杂项 | 依赖更新、构建配置、`.gitignore` 调整 |
-| `build` | 构建系统 | `Cargo.toml`、`tauri.conf.json`、Vite 配置变更 |
+| `build` | 构建系统 | `pyproject.toml`、Tauri 配置、前端构建配置变更 |
 | `ci` | CI 配置 | GitHub Actions、Gitee Go 等流水线 |
 | `revert` | 回滚 | 撤销之前的提交 |
 
@@ -34,20 +34,28 @@
 
 | scope | 对应模块 |
 |---|---|
-| `agent` | `src-tauri/src/agent/` |
-| `model` | `src-tauri/src/model/` |
-| `tools` | `src-tauri/src/tools/` |
-| `permission` | `src-tauri/src/permission/` |
-| `workspace` | `src-tauri/src/workspace/` |
-| `session` | `src-tauri/src/session/` |
-| `events` | `src-tauri/src/events/` |
-| `storage` | `src-tauri/src/storage/` |
-| `commands` | `src-tauri/src/commands/` |
-| `ui` | Vue 前端 |
+| `runtime` | `src/agent/runtime.py` |
+| `bootstrap` | `src/agent/bootstrap.py` |
+| `entrypoints` | `src/agent/entrypoints/` |
+| `gateway` | `src/agent/gateway/` |
+| `core` | `src/agent/core/` |
+| `domain` | `src/agent/domain/` |
+| `adapters` | `src/agent/adapters/`、`src/agent/factory/` |
+| `context` | `src/agent/context/` |
+| `skills` | `src/agent/skills/` |
+| `tools` | `src/agent/tools/` |
+| `security` | `src/agent/security/` |
+| `sandbox` | `src/agent/sandbox/` |
+| `storage` | `src/agent/storage/` |
+| `config` | `src/agent/config/`、`config/` |
+| `utils` | `src/agent/utils/` |
+| `tui` | `ui-tui/` |
+| `gui` | `ui-gui/` |
 | `deps` | 依赖变更 |
-| `config` | 构建/配置文件 |
+| `ci` | GitHub Actions 和流水线配置 |
+| `docs` | README、架构和详细设计文档 |
 
-scope 不是必填，但填了之后 `git log` 更清晰。多个 scope 可用逗号分隔，如 `feat(agent,tools): ...`。
+scope 不是必填，但填了之后 `git log` 更清晰。多个 scope 可用逗号分隔，如 `feat(gateway,tools): ...`。
 
 ### Subject 规则
 
@@ -59,15 +67,15 @@ scope 不是必填，但填了之后 `git log` 更清晰。多个 scope 可用�
 ### 示例
 
 ```
-feat(workspace): 添加工作区创建与打开功能
-feat(permission): 实现 Capability + Policy + Decision 权限门控
-fix(tools): 修复 read_file 路径越界检查遗漏
-refactor(agent): 拆分循环引擎为独立函数
+feat(gateway): 添加本地 JSON-RPC Gateway
+feat(runtime): 添加 AgentRuntime 共享入口
+fix(security): 修复审批指纹绑定错误
+refactor(runtime): 统一前端运行时入口
 docs: 添加系统设计文档
-chore(deps): 升级 reqwest 到 0.12
-build(config): 配置 Tauri 窗口最小尺寸
-style(ui): 统一 Vue 组件缩进
-test(permission): 补充 JIT 授权过期测试
+chore(deps): 升级 setproctitle 到 1.3.8
+build(gui): 配置 Tauri 窗口最小尺寸
+style(tui): 统一 Node 组件缩进
+test(gateway): 补充取消请求测试
 ```
 
 ### 提交前检查清单
@@ -76,4 +84,4 @@ test(permission): 补充 JIT 授权过期测试
 2. `scope` 是否对应实际改动的模块
 3. `subject` 是否简洁、祈使句、无句号
 4. 一次提交是否只做一件事（不要把“加功能 + 改格式 + 更新文档”混在一个 commit）
-5. 是否误提交了 `node_modules/`、`target/`、`.env` 等
+5. 是否误提交了 `node_modules/`、`target/`、`.venv/`、`dist/`、`.env` 等
