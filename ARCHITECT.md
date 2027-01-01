@@ -88,7 +88,7 @@
 ## 3. 目标目录结构
 
 ```text
-personal-agent/
+razor-agent/
 │
 ├── ARCHITECT.md
 ├── pyproject.toml
