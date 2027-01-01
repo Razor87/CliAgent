@@ -9,7 +9,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档状态 | Frozen Baseline |
-| 基线版本 | `v1.2.17` |
+| 基线版本 | `v1.2.18` |
 | 最后修订 | `2027-01-01` |
 | 适用范围 | 模块划分、目录结构、依赖方向、安全边界、阶段门禁和演进规则 |
 
@@ -37,6 +37,7 @@
 | `v1.2.15` | `2026-12-29` | 冻结 `v0.1.0` 功能基线与当前架构边界 |
 | `v1.2.16` | `2027-01-01` | 分离共享 AgentRuntime、CLI 前端和兼容入口，预留 TUI/GUI 接入边界 |
 | `v1.2.17` | `2027-01-01` | 增加本地 JSON-RPC Gateway，明确 CLI 直连与 Node/Tauri/Electron 间接接入 |
+| `v1.2.18` | `2027-01-01` | 删除旧 `main.py` 兼容入口，CLI 只保留 `entrypoints/cli.py` 单一权威路径 |
 
 ## 1. 范围与架构目标
 
@@ -151,7 +152,6 @@ personal-agent/
 ├── src/
 │   └── agent/
 │       ├── __init__.py
-│       ├── main.py             # 旧入口兼容转发
 │       ├── runtime.py          # 与前端无关的共享运行时
 │       ├── bootstrap.py
 │       │
@@ -299,7 +299,7 @@ personal-agent/
     ├── test_docker_integration.py
     ├── test_instance_lock.py
     ├── test_gateway.py
-    ├── test_main.py
+    ├── test_cli.py
     ├── test_runtime.py
     ├── test_model_factory.py
     ├── test_model_retry.py
@@ -398,7 +398,7 @@ SandboxRunner
 - Gateway 通过 JSON-RPC 2.0 处理方法请求、流式事件、取消和审批回复；不复制 Agent Core、Tool Executor 或 Security 逻辑。
 - `AgentRuntime` 统一负责应用生命周期、会话 ID、模型选择、流式回调和取消令牌。
 - TUI/GUI 后续通过 Gateway 注入自己的 `ApprovalManager` 或审批桥接，不修改 Agent Core。
-- `main.py` 仅保留旧导入路径和 `python -m agent.main` 的兼容性，不承载新逻辑。
+- Python CLI 的唯一入口为 `entrypoints/cli.py`，不再保留 `main.py` 兼容层。
 - 详细规则见 [runtime-and-gateway.md](doc/design/runtime-and-gateway.md)。
 
 ### 5.2 Agent Core 与模型协议
@@ -510,7 +510,6 @@ SandboxRunner
 ```text
 src/agent/
 ├── __init__.py
-├── main.py
 ├── bootstrap.py
 ├── domain/
 │   ├── __init__.py

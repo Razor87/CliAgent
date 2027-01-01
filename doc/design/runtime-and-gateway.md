@@ -1,6 +1,6 @@
 # 共享运行时、Gateway 与多前端适配设计
 
-> 状态：详细设计 `v1.1.0`
+> 状态：详细设计 `v1.1.1`
 > 日期：`2027-01-01`
 > 上级基线：[ARCHITECT.md](../../ARCHITECT.md)
 
@@ -42,7 +42,6 @@ AgentLoop + Tools + Security + Sandbox + Storage
 - `src/agent/runtime.py`：前端无关的共享运行时；
 - `src/agent/entrypoints/cli.py`：Python CLI；
 - `src/agent/gateway/`：本地 JSON-RPC Gateway、审批桥接和 stdio 入口；
-- `src/agent/main.py`：旧入口兼容转发。
 
 当前未实现：
 
@@ -187,5 +186,5 @@ Gateway 不绕过 Security Manager，也不能把一次批准复用到其他 tur
 - `tests/test_runtime.py`：多轮会话、取消和关闭后拒绝调用；
 - `tests/test_gateway.py`：握手、RPC 查询、流式事件、完成/失败、取消、未知方法、
   审批桥接；
-- `tests/test_main.py`：旧 CLI 入口兼容；
+- `tests/test_cli.py`：CLI 输出渲染、REPL 和入口行为；
 - `tests/test_process_identity.py`：命令名、进程名和线程名。

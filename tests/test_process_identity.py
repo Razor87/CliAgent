@@ -1,6 +1,6 @@
 """进程与线程显示名称的单元测试。"""
 
-from agent.main import _build_parser
+from agent.entrypoints.cli import _build_parser
 from agent.utils import process
 
 

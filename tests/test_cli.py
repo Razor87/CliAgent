@@ -9,7 +9,7 @@ from agent.domain.response import (
     ModelResponse,
     OutputState,
 )
-from agent.main import _OutputPrinter, run_chat, run_once
+from agent.entrypoints.cli import _OutputPrinter, run_chat, run_once
 
 
 class FakeCompletions:
